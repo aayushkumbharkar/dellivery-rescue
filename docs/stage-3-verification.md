@@ -45,6 +45,9 @@ Held-out paraphrases (mock): 3/8, failures HLD001, HLD002, HLD003, HLD007, HLD00
 | Closed during a pending reminder, reminder fires first | `INELIGIBLE:NDR_CLOSED` once; later message silent; no duplicate events |
 | Closed after the turn's first check, before the reply is committed (during the provider call) — D3-12 | the generated readback is discarded: `{"messages":[]}`, no outbound row, no `readback_sent`; `ineligible` / `NDR_CLOSED` with one `conversation_closed` (`stage: pre_reply`); reminder cancelled; message stored encrypted; next message silent |
 | Same, NDR closed but shipment unchanged / TMS unavailable at the final check | Ops (`NDR_SHIPMENT_CONFLICT`) / `503 TMS_UNAVAILABLE`, nothing persisted, the resend is answered |
+| NDR still open, shipment becomes `RTO_CONFIRMED` during the provider call (final check reads both) | reply discarded; `needs_ops_review` / `NDR_SHIPMENT_CONFLICT`; exactly one `escalated_to_ops` (`stage: pre_reply`), no `conversation_closed`, no `readback_sent`, opener only; later messages silent, no write, no second escalation |
+| Both still eligible at the final check | reply committed and returned; the turn made 2 NDR lookups and 2 shipment reads |
+| Final check: shipment read fails (NDR lookup ok) / NDR lookup fails | `503 TMS_UNAVAILABLE`, no reply, nothing persisted; the resend is answered |
 | Closed between the gate and the confirmation's write | the executor's fresh read blocks the write; the handoff reply is discarded; `policy_denied` recorded once; never "Done" |
 | STOP on a closed case — D3-11 | silent; shipment-scope suppression; TMS opt-out written via the executor; one `opt_out_recorded`; no provider call, no recovery write |
 | STOP on a silenced closed case, production scope | contact-scope suppression (tenant + brand + 64-hex HMAC), TMS opt-out written |
@@ -58,6 +61,8 @@ Held-out paraphrases (mock): 3/8, failures HLD001, HLD002, HLD003, HLD007, HLD00
 | NDR no longer returned | `needs_ops_review` / `NDR_STATUS_UNKNOWN` |
 | TMS 500 on the NDR lookup / on the shipment read | `503 TMS_UNAVAILABLE` + `Retry-After`; nothing persisted; state, case and reminder unchanged; recovers on resend |
 | TMS timeout | same; recovers when the TMS answers |
+
+**TMS request cost (D3-12, final check reads NDR and shipment).** An ordinary assistant reply costs up to **4 eligibility reads**: an NDR lookup and a shipment read at the start of the turn, and both again immediately before the commit. A reply reporting a same-turn verified write skips the final check; a turn that writes adds the ActionExecutor's own reads. With `TMS_RATE_LIMIT_PER_MINUTE=20` per key, the theoretical ceiling is **5 ordinary replies per minute per key** (20 ÷ 4), shared by every conversation on that key; beyond it a turn answers `503 TMS_RATE_LIMITED`. Transport retries of a failed read count against the same budget, so the real figure under faults is lower.
 
 Also: `test/unit/case-eligibility.test.ts` (turn eligibility, incl. disagreement rules), `test/workers/reminders.test.ts` (fire-time disagreement → Ops), `test/workers/conversation-lease.test.ts` (refused commit after a verified write: the resend is now silent).
 

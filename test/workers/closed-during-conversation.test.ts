@@ -176,7 +176,78 @@ describe("NDR closed after the conversation started", () => {
     expect(await count(r, id, "message_outbound")).toBe(1);
   });
 
-  it("TMS unavailable at the final check: no reply, the retryable error, nothing persisted; the resend is answered", async () => {
+  it("NDR still open but the shipment becomes RTO-confirmed while the reply is generated: reply suppressed, Ops once, no stale reply later", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    const deps: ServiceDeps = {
+      ...r.deps,
+      provider: { name: "rto-spy", model: "spy", propose: (req: LlmRequest) => ((r.api.tms.shipments.get(n.awb)!.status = "RTO_CONFIRMED"), r.spy.propose(req)) },
+    };
+    expect(r.api.ndrs.get(n.awb)!.status).toBe("open");
+    expect(await handleMessage(r.e, deps, r.tenant, id, "tomorrow evening please")).toEqual({ kind: "ok", messages: [] });
+    expect(r.api.ndrs.get(n.awb)!.status).toBe("open"); // the NDR never closed: only the shipment shows it
+    expect(r.spy.requests.length).toBe(1);
+    expect(r.api.writes()).toHaveLength(0);
+    expect(await conv(r, id)).toMatchObject({ state: "needs_ops_review", eligibility_code: "NDR_SHIPMENT_CONFLICT", reminder_status: "cancelled" });
+    expect(await caseRow(r, id)).toMatchObject({ status: "needs_ops_review", eligibility: "needs_ops_review", eligibility_code: "NDR_SHIPMENT_CONFLICT" });
+    const esc = (await events(r, id)).filter((e) => e.event_type === "escalated_to_ops");
+    expect(esc.map((e) => JSON.parse(e.detail_json))).toEqual([{ stage: "pre_reply", code: "NDR_SHIPMENT_CONFLICT", reason: "ineligible_during_conversation" }]);
+    expect(await count(r, id, "conversation_closed")).toBe(0);
+    expect(await count(r, id, "readback_sent")).toBe(0);
+    expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound")).toHaveLength(1); // opener only
+    await expectInboundRecordedSilently(r, id, "tomorrow evening please");
+    // Later messages: silent, no provider, no write, no second escalation.
+    expect(await r.say(id, "Yes, correct")).toEqual({ status: 200, body: { messages: [] } });
+    expect(r.spy.requests.length).toBe(1);
+    expect(r.api.writes()).toHaveLength(0);
+    expect(await count(r, id, "escalated_to_ops")).toBe(1);
+    expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound")).toHaveLength(1);
+  });
+
+  it("NDR and shipment both still eligible at the final check: the reply is committed and returned; both are re-read", async () => {
+    const r = rig();
+    const { id } = await opened(r);
+    const from = r.api.requests.length;
+    const res = await r.say(id, "tomorrow evening please");
+    expect(res.status).toBe(200);
+    expect(res.body.messages[0]!.text).toMatch(/evening/);
+    const gets = r.api.requests.slice(from).filter((q) => q.method === "GET").map((q) => q.path);
+    expect(gets.filter((p) => /^\/v1\/shipments\/[^/]+$/.test(p))).toHaveLength(2); // turn check + final check
+    expect(gets.filter((p) => p === "/v1/ndr")).toHaveLength(2); // NDR lookups: turn check + final check
+    expect(await count(r, id, "readback_sent")).toBe(1);
+    expect(await count(r, id, "escalated_to_ops") + (await count(r, id, "conversation_closed"))).toBe(0);
+  });
+
+  it("shipment read fails at the final check (NDR lookup succeeds): no reply, the retryable error, nothing persisted", async () => {
+    const r = rig();
+    const { id } = await opened(r);
+    const before = await conv(r, id);
+    let generated = false;
+    let finalLookups = 0;
+    const deps: ServiceDeps = {
+      ...r.deps,
+      provider: { name: "gen-spy", model: "spy", propose: (req: LlmRequest) => ((generated = true), r.spy.propose(req)) },
+      fetch: async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (generated && (init?.method ?? "GET") === "GET") {
+          if (/\/v1\/shipments\/[^/]+$/.test(path)) return new Response(JSON.stringify({ error: "boom" }), { status: 500, headers: { "content-type": "application/json" } });
+          finalLookups++;
+        }
+        return r.api.fetch(input, init);
+      },
+    };
+    expect(await handleMessage(r.e, deps, r.tenant, id, "tomorrow evening please")).toEqual({ kind: "error", status: 503, code: "TMS_UNAVAILABLE", retryAfterSeconds: 30 });
+    expect(finalLookups).toBeGreaterThan(0); // the final NDR lookup itself succeeded
+    expect(await conv(r, id)).toEqual(before);
+    expect((await repo().listMessages(r.tenant, id)).map((m) => m.direction)).toEqual(["outbound"]);
+    expect(await jobs(r, id)).toEqual([{ kind: "reminder", status: "scheduled" }]);
+    expect(await count(r, id, "conversation_closed") + (await count(r, id, "escalated_to_ops"))).toBe(0);
+    expect(r.logs.join("\n")).toContain("turn_final_eligibility_unknown");
+    const again = await r.say(id, "tomorrow evening please");
+    expect(again.body.messages[0]!.text).toMatch(/evening/);
+  });
+
+  it("NDR lookup fails at the final check: no reply, the retryable error, nothing persisted; the resend is answered", async () => {
     const r = rig();
     const { id } = await opened(r);
     const before = await conv(r, id);

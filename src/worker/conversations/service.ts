@@ -241,17 +241,13 @@ function unknownFrom(r: { kind: "rejected"; status: number } | { kind: "rate_lim
 }
 
 /**
- * `final` (D3-12, the check immediately before a reply): the same evaluation, but when the fresh
- * NDR lookup still reports the NDR open, closure cannot be confirmed and the shipment is not
- * re-read (one extra TMS read per reply instead of two; the turn's first check, moments earlier,
- * already evaluated everything else). Any other lookup result gets the full evaluation.
+ * Fresh NDR lookup + shipment read, evaluated by `evaluateTurnEligibility`. Used both at the start
+ * of a turn and (D3-12) immediately before a reply is committed; both reads are always made, so an
+ * NDR that still reads open with an RTO-confirmed shipment is caught as NDR_SHIPMENT_CONFLICT.
  */
-async function turnEligibility(env: AppEnv, client: TmsClient, conv: ConversationRow, awb: string, config: BrandConfig, o: { final?: boolean } = {}): Promise<TurnGate> {
+async function turnEligibility(env: AppEnv, client: TmsClient, conv: ConversationRow, awb: string, config: BrandConfig): Promise<TurnGate> {
   const look = await client.lookupNdr(awb);
   if (look.kind === "rejected" || look.kind === "rate_limited" || look.kind === "error") return unknownFrom(look, "ndr");
-  if (o.final && look.kind === "ok" && look.value !== null && look.value.ndr.awb === awb && look.value.status === "open") {
-    return { kind: "decided", result: { eligible: true }, ndrStatus: "open", shipment: null };
-  }
   const sr = await client.getShipment(awb);
   if (sr.kind === "rejected" || sr.kind === "rate_limited" || sr.kind === "error") return unknownFrom(sr, "shipment");
   const sh = shipmentEvidence(sr);
@@ -765,7 +761,7 @@ async function runTurn(
   //     turn's own VERIFIED write is exempt: that write is what closes the NDR (reattempt / RTO),
   //     and a verified result is the one thing a customer may be told is done.
   if (messages.length > 0 && ex?.outcome !== "verified") {
-    const last = await turnEligibility(env, client, conv, tctx.awb, config, { final: true });
+    const last = await turnEligibility(env, client, conv, tctx.awb, config);
     if (last.kind === "unknown") {
       // No reply while eligibility is unknown; the existing retryable error, nothing persisted.
       log.warn("turn_final_eligibility_unknown", { conversation_id: conversationId, reason: last.reason, action_outcome: ex?.outcome ?? null });
