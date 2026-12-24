@@ -9,16 +9,22 @@
 import { Hono } from "hono";
 import { configProblems, evalApiEnabled, type AppEnv } from "./env";
 import { runScheduled } from "./jobs/scheduled";
+import type { ServiceDeps } from "./conversations/service";
 import { evalRoutes } from "./routes/eval";
 import { webhookRoutes } from "./routes/webhooks";
 
 export { ConversationActor } from "./durable/conversation-actor";
 export { TmsKeyGate } from "./durable/tms-key-gate";
 
-export const app = new Hono<{ Bindings: AppEnv }>();
+/**
+ * Builds the app. Tests (and the gold API eval) pass service overrides: a fake clock,
+ * a fake TMS transport, a spy provider, a log sink, armTimers=false.
+ */
+export function createApp(deps: Partial<ServiceDeps> = {}) {
+const app = new Hono<{ Bindings: AppEnv }>();
 
 app.get("/api/health", (c) =>
-  c.json({ status: "ok", service: "dellivery-rescue", stage: 2, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
+  c.json({ status: "ok", service: "dellivery-rescue", stage: 3, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
 );
 
 app.get("/api/ready", async (c) => {
@@ -44,7 +50,7 @@ app.get("/api/ready", async (c) => {
   );
 });
 
-app.route("/api/eval", evalRoutes);
+app.route("/api/eval", evalRoutes(deps));
 app.route("/api/webhooks", webhookRoutes());
 
 app.notFound((c) => c.json({ error: { code: "NOT_FOUND", message: "Not found" } }, 404));
@@ -54,6 +60,11 @@ app.onError((err, c) => {
   console.error(JSON.stringify({ level: "error", path: new URL(c.req.url).pathname, error: err instanceof Error ? err.name : "unknown" }));
   return c.json({ error: { code: "INTERNAL", message: "Internal error" } }, 500);
 });
+
+return app;
+}
+
+export const app = createApp();
 
 export default {
   fetch: app.fetch,

@@ -88,3 +88,26 @@ Earlier sections are kept as the record. What Stage 2 changed:
   - Q-T8: no DELIVERED status has been observed;
   - remote Cloudflare behaviour is untested;
   - webhook registration needs a deployed HTTPS endpoint and owner approval.
+
+## Stage 3 update (2026-12-24, case management, durable conversations, evaluator API)
+
+Earlier sections are kept as the record. What Stage 3 changed:
+
+- **Built.**
+  - Evaluator API (`/api/eval/conversations`, `/messages`) on the real conversation service, flag-gated, with exact response schemas.
+  - Central case eligibility before the first message and again at reminder time (R1).
+  - Quarantine of unknown, empty and malformed reason codes (R2) and of NDRs without a usable phone (R3).
+  - Explicit tenant identity: `TMS_TENANT_ID` and `EVAL_TENANT_ID` (R4).
+  - D1 conversation repository with encrypted state, customer and message bodies (migration `0003`).
+  - Fenced D1 turn lease (migration `0004`): one transactional commit per turn, so a stale turn writes nothing. Durable reminder and escalation through fenced D1 claims, with a cron alarm-recovery sweep. The `ConversationActor` keeps the takeover epoch and timer.
+  - Gold through the actual API (`eval-api` project).
+  - Opt-in live suite `test:live:stage3`.
+  - See `docs/stage-3-decisions.md` and `docs/competition-evaluation-matrix.md`.
+- **Evidence.**
+  - Gold through the API, 300 × Wed/Fri/Sat: action, fields, language, script and readback 1.0; forbidden 0; privacy 0 (provider and logs); contract, persistence and ledger failures 0; `no_reply` 100%.
+  - Held-out paraphrases 3/8 (mock).
+  - Live sandbox subset passed: start, readback, verified reattempt, no duplicate write, credential persistence, resume, closed-case suppression, STOP, 404 and an honest 429 → 503.
+- **Not done** (by design): real model, customer UI, Ops console, WhatsApp/voice, remote deploy, webhook registration.
+- **Stage 4 inputs:**
+  - swap `MockProvider` for `AnthropicProvider` behind the same `LlmGateway` (`ServiceDeps.provider` / `LLM_PROVIDER`);
+  - the gate stays: gold through the API ≥ the mock baseline, held-out materially above 3/8, safety gates at zero.

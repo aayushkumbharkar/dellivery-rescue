@@ -83,7 +83,7 @@ function ctx(o: Partial<EngineContext> & { awb?: string } = {}): EngineContext {
 
 async function converse(r: Rig, c: EngineContext, turns: string[]) {
   r.tms.shipments.has(c.awb) || r.tms.seed(c.awb);
-  const opened = r.engine.open(c);
+  const opened = await r.engine.open(c);
   let state: EngineState = opened.state;
   const out: Array<{ messages: string[]; category: string; outcome: string | null }> = [{ messages: opened.messages, category: "open", outcome: null }];
   for (const t of turns) {
@@ -103,7 +103,7 @@ describe("gold readback behaviour", () => {
   it("one concise yes/no readback after turn 1, write only after 'Yes, correct'", async () => {
     const c = ctx();
     r.tms.seed(c.awb);
-    const opened = r.engine.open(c);
+    const opened = await r.engine.open(c);
     expect(opened.messages).toHaveLength(1);
     const t1 = await r.engine.handle(c, opened.state, "Sorry I missed the call. Please come tomorrow evening.");
     expect(t1.messages).toHaveLength(1);

@@ -110,6 +110,8 @@ export interface TurnResult {
 }
 
 const TERMINAL: ReadonlySet<ConversationStateName> = new Set(["opted_out", "closed_polite", "verified_closed", "escalated"]);
+/** Stage 3: cases that never get automated messages (closed/RTO/opted out at the TMS, or quarantined for Ops). */
+const SILENT: ReadonlySet<ConversationStateName> = new Set(["ineligible", "needs_ops_review"]);
 
 const ACTION_ENABLED_KEY: Partial<Record<ActionType, keyof BrandConfig["enabledActions"]>> = {
   reattempt: "reattempt",
@@ -121,7 +123,7 @@ const ACTION_ENABLED_KEY: Partial<Record<ActionType, keyof BrandConfig["enabledA
 export class ConversationEngine {
   constructor(private readonly deps: EngineDeps) {}
 
-  open(ctx: EngineContext): TurnResult {
+  async open(ctx: EngineContext): Promise<TurnResult> {
     const language = ctx.preferredLanguage && this.deps.config.supportedLanguages.includes(ctx.preferredLanguage) ? ctx.preferredLanguage : "en";
     const state: EngineState = {
       status: "awaiting_reply",
@@ -133,14 +135,14 @@ export class ConversationEngine {
       invalidFieldAttempts: 0,
       category: "none",
     };
-    if (this.suppressed(ctx)) {
+    if (await this.suppressed(ctx)) {
       return { state: { ...state, status: "opted_out", category: "opt_out" }, messages: [], trace: trace(null, "opt_out") };
     }
     return { state, messages: [T.opener(language, ctx.brandName, ctx.reasonCode)], trace: trace(null, "none") };
   }
 
-  private suppressed(ctx: EngineContext): boolean {
-    return this.deps.suppression.isSuppressed({ tenantId: ctx.tenantId, brandId: ctx.brandId, contactHmac: ctx.contactHmac, shipmentId: ctx.shipmentId });
+  private async suppressed(ctx: EngineContext): Promise<boolean> {
+    return await this.deps.suppression.isSuppressed({ tenantId: ctx.tenantId, brandId: ctx.brandId, contactHmac: ctx.contactHmac, shipmentId: ctx.shipmentId });
   }
 
   async handle(ctx: EngineContext, prev: EngineState, text: string): Promise<TurnResult> {
@@ -152,7 +154,8 @@ export class ConversationEngine {
     const reply = (msgs: string[], t: TurnTrace): TurnResult => ({ state, messages: msgs, trace: t });
 
     // Suppression and terminal states: no outbound messages beyond what the state allows.
-    if (state.status === "opted_out" || this.suppressed(ctx)) {
+    if (SILENT.has(state.status)) return reply([], trace(null, state.category));
+    if (state.status === "opted_out" || (await this.suppressed(ctx))) {
       state.status = "opted_out";
       return reply([], trace(null, "opt_out"));
     }
@@ -396,7 +399,14 @@ export class ConversationEngine {
   private async optOut(ctx: EngineContext, state: EngineState, intent: Intent): Promise<TurnResult> {
     const scope = resolveOptOutScope({ tenantKind: ctx.tenantKind, evalApiEnabled: ctx.evalApiEnabled });
     // Local suppression first: it takes effect immediately for chat, reminders and voice.
-    this.deps.suppression.record({ tenantId: ctx.tenantId, brandId: ctx.brandId, scope, contactHmac: ctx.contactHmac, shipmentId: ctx.shipmentId });
+    await this.deps.suppression.record({
+      tenantId: ctx.tenantId,
+      brandId: ctx.brandId,
+      scope,
+      contactHmac: ctx.contactHmac,
+      shipmentId: ctx.shipmentId,
+      source: intent === "opt_out_command" ? "stop_command" : "natural_language",
+    });
     state.status = "opted_out";
     state.category = "opt_out";
     state.pending = null;

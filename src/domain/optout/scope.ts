@@ -45,6 +45,8 @@ export interface SuppressionRecord {
   scope: OptOutScope;
   contactHmac: string;
   shipmentId: string;
+  /** How the opt-out was expressed (stored by the D1 store; ignored in memory). */
+  source?: "stop_command" | "natural_language" | "operator" | "tms";
 }
 
 export interface SuppressionLookup {
@@ -54,9 +56,13 @@ export interface SuppressionLookup {
   shipmentId: string;
 }
 
+/**
+ * Stage 3: async so the D1 store (worker/db/d1-suppression-store.ts) is checked
+ * directly, at the moment of use (opener, every turn, reminder fire time).
+ */
 export interface SuppressionStore {
-  record(r: SuppressionRecord): void;
-  isSuppressed(q: SuppressionLookup): boolean;
+  record(r: SuppressionRecord): void | Promise<void>;
+  isSuppressed(q: SuppressionLookup): boolean | Promise<boolean>;
 }
 
 /** Mirrors the D1 customer_opt_outs uniqueness rules; used by tests and the eval harness. */

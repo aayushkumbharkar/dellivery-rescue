@@ -34,7 +34,12 @@ export const TmsNdrEventSchema = z.object({
   ndr_id: z.string().min(1),
   awb: z.string().min(1),
   brand: z.string(),
-  reason_code: z.string().min(1),
+  /**
+   * Stage 3 (R2): any string is accepted at the wire boundary, including empty.
+   * The ingestor matches it exactly against REASON_CODES and quarantines the
+   * rest for Ops (domain/cases/reason.ts) instead of dropping the NDR.
+   */
+  reason_code: z.string(),
   courier_remark: z.string(),
   attempt_no: z.number().int(),
   attempted_at: z.string(),

@@ -133,9 +133,11 @@ describe("scheduled job", () => {
   it("with a key: creates the deployment tenant (key encrypted), polls both feeds through the key's DO gate", async () => {
     const key = `sk_test_FAKE_cron_${crypto.randomUUID()}`;
     const tms = new FakeTmsHttp(120, 30);
-    const e = { ...env, TMS_API_KEY: key, TMS_BASE_URL: "https://tms.fake.invalid" } as AppEnv;
+    const e = { ...env, TMS_API_KEY: key, TMS_TENANT_ID: "tnt_cron_deploy", TMS_BASE_URL: "https://tms.fake.invalid" } as AppEnv;
     const r = await runScheduled(e, new FakeClock(NOW), { fetch: tms.fetch, sleep: async () => undefined });
-    expect(r.tenant).toMatch(/^tnt_[0-9a-f]{24}$/);
+    // R4: the CONFIGURED tenant id, never one derived from the key.
+    expect(r.tenant).toBe("tnt_cron_deploy");
+    expect(r.reminders).toBe(0);
     expect(r.open).toBe("completed");
     expect(r.closed).toBe("completed");
     const n = await env.DB.prepare("SELECT COUNT(*) AS n FROM ndr_cases WHERE tenant_id = ?").bind(r.tenant).first<{ n: number }>();
@@ -145,5 +147,41 @@ describe("scheduled job", () => {
     // Second run: same tenant, nothing due yet.
     const r2 = await runScheduled(e, new FakeClock(NOW + 60_000), { fetch: tms.fetch, sleep: async () => undefined });
     expect(r2).toMatchObject({ tenant: r.tenant, open: "not_due", closed: "not_due" });
+  });
+
+  it("R4: a key without TMS_TENANT_ID is skipped by NAME (no derived or fallback tenant, no TMS traffic)", async () => {
+    let calls = 0;
+    const fetchSpy = (async () => {
+      calls++;
+      return new Response("{}", { status: 500 });
+    }) as typeof fetch;
+    for (const t of [undefined, "", "bad id"]) {
+      const r = await runScheduled({ ...env, TMS_API_KEY: `sk_test_FAKE_${crypto.randomUUID()}`, TMS_TENANT_ID: t } as AppEnv, new FakeClock(NOW), { fetch: fetchSpy });
+      expect(r).toMatchObject({ tenant: null, skipped: "TENANT_CONFIG:TMS_TENANT_ID" });
+    }
+    expect(calls).toBe(0);
+    const tnt = await env.DB.prepare("SELECT COUNT(*) AS n FROM tenants WHERE id LIKE 'tnt\\_%' ESCAPE '\\' AND length(id) = 28").first<{ n: number }>();
+    expect(tnt!.n).toBe(0); // no fingerprint-derived tenant rows
+  });
+
+  it("R4: rotating TMS_API_KEY keeps the tenant; existing cases stay attached and the new key becomes active", async () => {
+    const tenant = "tnt_cron_rotation";
+    const oldKey = `sk_test_FAKE_old_${crypto.randomUUID()}`;
+    const newKey = `sk_test_FAKE_new_${crypto.randomUUID()}`;
+    const tms = new FakeTmsHttp(10, 0);
+    const r1 = await runScheduled({ ...env, TMS_API_KEY: oldKey, TMS_TENANT_ID: tenant, TMS_BASE_URL: "https://tms.fake.invalid" } as AppEnv, new FakeClock(NOW), { fetch: tms.fetch, sleep: async () => undefined });
+    expect(r1.tenant).toBe(tenant);
+    const before = await env.DB.prepare("SELECT COUNT(*) AS n FROM ndr_cases WHERE tenant_id = ?").bind(tenant).first<{ n: number }>();
+    expect(before!.n).toBe(10);
+    const r2 = await runScheduled({ ...env, TMS_API_KEY: newKey, TMS_TENANT_ID: tenant, TMS_BASE_URL: "https://tms.fake.invalid" } as AppEnv, new FakeClock(NOW + 10 * 60_000), { fetch: tms.fetch, sleep: async () => undefined });
+    expect(r2.tenant).toBe(tenant);
+    const after = await env.DB.prepare("SELECT COUNT(*) AS n FROM ndr_cases WHERE tenant_id = ?").bind(tenant).first<{ n: number }>();
+    expect(after!.n).toBe(10); // no orphaned or duplicated cases
+    const creds = await env.DB.prepare("SELECT COUNT(*) AS n FROM tms_credentials WHERE tenant_id = ?").bind(tenant).first<{ n: number }>();
+    expect(creds!.n).toBe(2);
+    const { credentialStore } = await import("../../src/worker/tms/client-factory");
+    expect(await credentialStore(env as AppEnv).getKey(tenant)).toBe(newKey);
+    // Response bodies never expose the key fingerprint.
+    expect(JSON.stringify(r2)).not.toMatch(/[0-9a-f]{64}/);
   });
 });

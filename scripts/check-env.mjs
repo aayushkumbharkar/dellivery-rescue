@@ -52,6 +52,9 @@ const SPEC = {
   WEBHOOK_SECRET: { required: () => false, check: isB64Key32, generate: true },
   TMS_API_KEY: { required: (p) => p === "live", check: (v) => v.length >= 16 && !isPlaceholder(v) },
   TMS_BASE_URL: { required: (p) => p === "live", check: isHttpsUrl },
+  // R4 (Stage 3): explicit tenant ids, never derived from a key. Same rule as src/worker/config/tenants.ts.
+  TMS_TENANT_ID: { required: (p) => p === "live", check: (v) => /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(v) },
+  EVAL_TENANT_ID: { required: () => false, check: (v) => /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(v) },
   CREDENTIAL_KEY_VERSION: { required: () => false, check: (v) => /^[1-9]\d*$/.test(v) },
   CREDENTIAL_ENCRYPTION_KEY_PREVIOUS: { required: () => false, check: isB64Key32 },
   ANTHROPIC_API_KEY: { required: () => false, check: (v) => v.length > 0 },

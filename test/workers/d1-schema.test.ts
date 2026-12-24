@@ -318,3 +318,72 @@ describe("tenant isolation", () => {
     ).rejects.toThrow(/FOREIGN KEY/);
   });
 });
+
+describe("Stage 3 (migration 0003): cases, eligibility, conversations", () => {
+  let attempt = 10;
+  const caseRow = (w: World, reason: string, eligibility: string, raw: string | null = null) =>
+    run(
+      `INSERT INTO ndr_cases (id, tenant_id, shipment_id, ndr_id, attempt_no, reason_code, reason_code_raw, attempted_at, source, content_hash, status, eligibility, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, '2026-12-23T10:00:00+05:30', 'eval', ?, 'needs_ops_review', ?, ?, ?)`,
+      uid("c"), w.tenant, w.shipment, uid("NDR"), ++attempt, reason, raw, HEX64("d"), eligibility, NOW, NOW,
+    );
+  const conv = (w: World, state: string, id = uid("conv_0123456789abcdef")) =>
+    run(
+      "INSERT INTO conversations (id, tenant_id, case_id, shipment_id, channel, state, language, created_at, updated_at) VALUES (?, ?, ?, ?, 'eval', ?, 'en', ?, ?)",
+      id, w.tenant, w.kase, w.shipment, state, NOW, NOW,
+    ).then(() => id);
+
+  it("R2: an UNKNOWN reason code must be quarantined for Ops, and its raw code is bounded", async () => {
+    const w = await world("evaluator");
+    await caseRow(w, "UNKNOWN", "needs_ops_review", "SOMETHING_NEW");
+    await expect(caseRow(w, "UNKNOWN", "eligible", "SOMETHING_NEW")).rejects.toThrow(/CHECK/);
+    await expect(caseRow(w, "UNKNOWN", "needs_ops_review", "X".repeat(65))).rejects.toThrow(/CHECK/);
+    await expect(caseRow(w, "NOT_A_CODE", "needs_ops_review")).rejects.toThrow(/CHECK/);
+  });
+
+  it("eligibility values are a closed set", async () => {
+    const w = await world("evaluator");
+    await expect(caseRow(w, "ADDRESS_ISSUE", "maybe")).rejects.toThrow(/CHECK/);
+  });
+
+  it("non-outbound conversations (ineligible / needs_ops_review) do not block a later active one", async () => {
+    const w = await world("evaluator");
+    await conv(w, "ineligible");
+    await conv(w, "needs_ops_review");
+    await conv(w, "awaiting_reply");
+    await expect(conv(w, "opened")).rejects.toThrow(/UNIQUE/);
+    await expect(conv(w, "bogus_state")).rejects.toThrow(/CHECK/);
+  });
+
+  it("conversation status columns are closed sets; protected columns are ciphertext; contact identity is a 64-hex HMAC", async () => {
+    const w = await world("evaluator");
+    const c = await conv(w, "verified_closed");
+    await expect(run("UPDATE conversations SET reminder_status = 'maybe' WHERE id = ?", c)).rejects.toThrow(/CHECK/);
+    await expect(run("UPDATE conversations SET confirmation_status = 'perhaps' WHERE id = ?", c)).rejects.toThrow(/CHECK/);
+    await expect(run("UPDATE conversations SET customer_ct = 'Zorawar Sentinelkumar' WHERE id = ?", c)).rejects.toThrow(/CHECK/);
+    await expect(run("UPDATE conversations SET contact_hmac = '9000012345' WHERE id = ?", c)).rejects.toThrow(/CHECK/);
+    await run("UPDATE conversations SET customer_ct = ?, contact_hmac = ?, reminder_status = 'sent', confirmation_status = 'confirmed' WHERE id = ?", CT, HEX64("a"), c);
+  });
+
+  it("message sequence numbers are unique per conversation", async () => {
+    const w = await world("evaluator");
+    const c = await conv(w, "awaiting_reply");
+    const msg = (seq: number) =>
+      run(
+        "INSERT INTO messages (id, tenant_id, conversation_id, direction, sender, body_ct, created_at, seq) VALUES (?, ?, ?, 'inbound', 'customer', ?, ?, ?)",
+        uid("m"), w.tenant, c, CT, NOW, seq,
+      );
+    await msg(1);
+    await msg(2);
+    await expect(msg(2)).rejects.toThrow(/UNIQUE/);
+  });
+
+  it("a conversation's credential must belong to the same tenant", async () => {
+    const a = await world("evaluator");
+    const b = await world("evaluator");
+    const credB = uid("cr");
+    await run("INSERT INTO tms_credentials (id, tenant_id, key_fingerprint, key_ciphertext, created_at) VALUES (?, ?, ?, ?, ?)", credB, b.tenant, HEX64("b"), CT, NOW);
+    const c = await conv(a, "awaiting_reply");
+    await expect(run("UPDATE conversations SET credential_id = ? WHERE id = ?", credB, c)).rejects.toThrow(/FOREIGN KEY/);
+  });
+});

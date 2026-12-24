@@ -245,13 +245,50 @@ describe("faults and recovery", () => {
     expect(await poller(tms).run(t, cfg())).toMatchObject({ outcome: "error", errorCode: "NON_ADVANCING_PAGE" });
   });
 
-  it("invalid records are counted, not ingested, and do not stop the scan", async () => {
+  it("invalid records are counted, not ingested, and do not stop the scan; unknown reasons are quarantined, not dropped (R2)", async () => {
     const t = await tenant();
     const tms = new FakeTmsHttp(60);
     tms.open[3] = { ...tms.open[3]!, reason_code: "SOMETHING_NEW" };
     (tms.open[7] as unknown as Record<string, unknown>).awb = undefined; // missing safety-critical field
     const [r] = await scanToCompletion(poller(tms), t, cfg());
-    expect(r!.scan).toMatchObject({ new: 58, invalid: 2, processed: 60 });
+    // Stage 3 (R2): the unknown-reason NDR is stored as an Ops item; only the record without an AWB is invalid.
+    expect(r!.scan).toMatchObject({ new: 59, invalid: 1, processed: 60 });
+    const q = await env.DB.prepare("SELECT id, reason_code, reason_code_raw, status, eligibility, eligibility_code FROM ndr_cases WHERE tenant_id = ? AND ndr_id = ?")
+      .bind(t, tms.open[3]!.ndr_id)
+      .first<Record<string, string>>();
+    expect(q).toMatchObject({ reason_code: "UNKNOWN", reason_code_raw: "SOMETHING_NEW", status: "needs_ops_review", eligibility: "needs_ops_review", eligibility_code: "UNKNOWN_REASON_CODE" });
+    const ev = await env.DB.prepare("SELECT event_type, detail_json FROM shipment_timeline WHERE tenant_id = ? AND case_id = ? ORDER BY id").bind(t, q!.id).all<{ event_type: string; detail_json: string }>();
+    expect(ev.results.map((e) => e.event_type)).toEqual(["ndr_ingested", "escalated_to_ops"]);
+    expect(JSON.parse(ev.results[1]!.detail_json)).toMatchObject({ code: "UNKNOWN_REASON_CODE" });
+  });
+
+  it("empty and malformed reason codes are quarantined with the original preserved (R2)", async () => {
+    const t = await tenant();
+    const tms = new FakeTmsHttp(3);
+    tms.open[0] = { ...tms.open[0]!, reason_code: "" };
+    tms.open[1] = { ...tms.open[1]!, reason_code: "addr issue / call 9000012345" };
+    const [r] = await scanToCompletion(poller(tms), t, cfg());
+    expect(r!.scan).toMatchObject({ new: 3, invalid: 0, processed: 3 });
+    const rows = await env.DB.prepare("SELECT ndr_id, reason_code, reason_code_raw, eligibility FROM ndr_cases WHERE tenant_id = ? ORDER BY ndr_id").bind(t).all<Record<string, string>>();
+    expect(rows.results[0]).toMatchObject({ reason_code: "UNKNOWN", reason_code_raw: "", eligibility: "needs_ops_review" });
+    expect(rows.results[1]).toMatchObject({ reason_code: "UNKNOWN", eligibility: "needs_ops_review" });
+    expect(rows.results[1]!.reason_code_raw).toContain("addr issue");
+    expect(rows.results[1]!.reason_code_raw).not.toContain("9000012345");
+    expect(rows.results[2]).toMatchObject({ reason_code: tms.open[2]!.reason_code, reason_code_raw: null, eligibility: "unchecked" });
+  });
+
+  it("an NDR without a usable phone is stored for Ops (R3), never dropped", async () => {
+    const t = await tenant();
+    const tms = new FakeTmsHttp(2);
+    tms.open[0] = { ...tms.open[0]!, customer: { ...tms.open[0]!.customer, phone: "12345" } };
+    const [r] = await scanToCompletion(poller(tms), t, cfg());
+    expect(r!.scan).toMatchObject({ new: 2, invalid: 0 });
+    const row = await env.DB.prepare(
+      "SELECT c.status, c.eligibility, c.eligibility_code, s.customer_id FROM ndr_cases c JOIN shipments s ON s.tenant_id = c.tenant_id AND s.id = c.shipment_id WHERE c.tenant_id = ? AND c.ndr_id = ?",
+    )
+      .bind(t, tms.open[0]!.ndr_id)
+      .first<Record<string, string | null>>();
+    expect(row).toEqual({ status: "needs_ops_review", eligibility: "needs_ops_review", eligibility_code: "NO_CONTACT", customer_id: null });
   });
 });
 

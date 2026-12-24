@@ -17,13 +17,14 @@
  * Ingestion never sets a shipment's TMS status from list data (list items carry
  * none); shipment status comes only from shipment reads.
  */
+import { normalizeReasonCode } from "../../domain/cases/reason";
 import { scrub } from "../../domain/logging/logger";
 import { encryptField } from "../../domain/privacy/crypto";
 import { contactIdentityHmac, normalizePhone } from "../../domain/optout/scope";
-import { REASON_CODES, type TmsNdrEvent } from "../../shared/contracts/tms";
+import type { TmsNdrEvent } from "../../shared/contracts/tms";
 import { canonicalJson, sha256Hex } from "../../domain/ledger/idempotency";
 
-export type IngestSource = "poll" | "webhook" | "lookup";
+export type IngestSource = "poll" | "webhook" | "lookup" | "eval";
 
 export interface IngestStats {
   processed: number;
@@ -33,9 +34,11 @@ export interface IngestStats {
   closedMarked: number;
   reattemptsConsumed: number;
   noContact: number;
+  /** Stage 3 (R2): NDRs stored with an unknown/empty/malformed reason code, as Ops items. */
+  quarantined: number;
 }
 
-export const emptyIngestStats = (): IngestStats => ({ processed: 0, new: 0, duplicates: 0, invalid: 0, closedMarked: 0, reattemptsConsumed: 0, noContact: 0 });
+export const emptyIngestStats = (): IngestStats => ({ processed: 0, new: 0, duplicates: 0, invalid: 0, closedMarked: 0, reattemptsConsumed: 0, noContact: 0, quarantined: 0 });
 
 export interface IngestKeys {
   dataKeyB64: string;
@@ -43,7 +46,6 @@ export interface IngestKeys {
 }
 
 const LANGS = new Set(["en", "hi", "hinglish", "ta"]);
-const REASONS = new Set<string>(REASON_CODES);
 
 async function did(prefix: string, ...parts: string[]): Promise<string> {
   return `${prefix}_${(await sha256Hex(parts.join("|"))).slice(0, 32)}`;
@@ -98,12 +100,15 @@ export class NdrIngestor {
         continue;
       }
       seenOnPage.add(item.ndr_id);
-      if (!REASONS.has(item.reason_code) || item.attempt_no < 1) {
+      // A non-positive attempt number cannot be placed in the case model: invalid.
+      // An unfamiliar reason code is NOT invalid: it is stored and quarantined (R2).
+      if (item.attempt_no < 1) {
         st.invalid++;
         continue;
       }
       const built = await this.buildInsert(tenantId, item, source, tmsStatus, now);
       if (!built.customer) st.noContact++;
+      if (built.quarantined) st.quarantined++;
       for (const s of built.stmts) {
         if (s.tag === "case") caseInsertIdx.push(stmts.length);
         if (s.tag === "consume") consumeIdx.push(stmts.length);
@@ -127,7 +132,7 @@ export class NdrIngestor {
     source: IngestSource,
     tmsStatus: "open" | "closed" | null,
     now: number,
-  ): Promise<{ customer: boolean; stmts: { tag: string; stmt: D1PreparedStatement }[] }> {
+  ): Promise<{ customer: boolean; quarantined: boolean; stmts: { tag: string; stmt: D1PreparedStatement }[] }> {
     const db = this.db;
     const k = this.keys;
     const brandId = await did("brd", tenantId, n.brand);
@@ -135,6 +140,10 @@ export class NdrIngestor {
     const caseId = await did("case", tenantId, n.ndr_id);
     const contentHash = await sha256Hex(canonicalJson(n));
     const phone = normalizePhone(n.customer.phone);
+    const reason = normalizeReasonCode(n.reason_code);
+    // Ops queue at ingestion (R2, R3). Known-reason cases with a contact stay
+    // 'unchecked': eligibility is decided on FRESH reads before any outreach (R1).
+    const opsCode = !reason.known ? "UNKNOWN_REASON_CODE" : !phone ? "NO_CONTACT" : null;
     const out: { tag: string; stmt: D1PreparedStatement }[] = [];
 
     out.push({ tag: "brand", stmt: db.prepare("INSERT OR IGNORE INTO brands (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)").bind(brandId, tenantId, n.brand, now) });
@@ -175,25 +184,42 @@ export class NdrIngestor {
       tag: "case",
       stmt: db
         .prepare(
-          `INSERT OR IGNORE INTO ndr_cases (id, tenant_id, shipment_id, ndr_id, attempt_no, reason_code, courier_remark_masked, attempted_at, source, content_hash,
-             status, tms_status, tms_status_observed_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO ndr_cases (id, tenant_id, shipment_id, ndr_id, attempt_no, reason_code, reason_code_raw, courier_remark_masked, attempted_at, source,
+             content_hash, status, tms_status, tms_status_observed_at, eligibility, eligibility_code, eligibility_checked_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
-        .bind(caseId, tenantId, shipmentId, n.ndr_id, n.attempt_no, n.reason_code, remark, n.attempted_at, source, contentHash, tmsStatus, tmsStatus ? now : null, now, now),
+        .bind(
+          caseId, tenantId, shipmentId, n.ndr_id, n.attempt_no, reason.code, reason.known ? null : reason.raw, remark, n.attempted_at, source,
+          contentHash, opsCode ? "needs_ops_review" : "open", tmsStatus, tmsStatus ? now : null,
+          opsCode ? "needs_ops_review" : "unchecked", opsCode, opsCode ? now : null, now, now,
+        ),
     });
 
-    // Timeline: only if this statement batch actually created the case.
+    // Timeline: only if this statement batch actually created the case (ids and codes only).
+    const onlyIfNew = `WHERE NOT EXISTS (SELECT 1 FROM shipment_timeline WHERE tenant_id = ? AND case_id = ? AND event_type = ?)
+             AND EXISTS (SELECT 1 FROM ndr_cases WHERE tenant_id = ? AND id = ?)`;
     out.push({
       tag: "timeline",
       stmt: db
         .prepare(
           `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, event_type, actor, detail_json, at)
            SELECT ?, ?, ?, 'ndr_ingested', 'tms', json_object('ndr_id', ?, 'source', ?, 'attempt_no', ?, 'reason_code', ?), ?
-           WHERE NOT EXISTS (SELECT 1 FROM shipment_timeline WHERE tenant_id = ? AND case_id = ? AND event_type = 'ndr_ingested')
-             AND EXISTS (SELECT 1 FROM ndr_cases WHERE tenant_id = ? AND id = ?)`,
+           ${onlyIfNew}`,
         )
-        .bind(tenantId, shipmentId, caseId, n.ndr_id, source, n.attempt_no, n.reason_code, now, tenantId, caseId, tenantId, caseId),
+        .bind(tenantId, shipmentId, caseId, n.ndr_id, source, n.attempt_no, reason.code, now, tenantId, caseId, "ndr_ingested", tenantId, caseId),
     });
+    if (opsCode) {
+      out.push({
+        tag: "timeline_ops",
+        stmt: db
+          .prepare(
+            `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, event_type, actor, detail_json, at)
+             SELECT ?, ?, ?, 'escalated_to_ops', 'system', json_object('code', ?, 'stage', 'ingestion', 'reason_problem', ?), ?
+             ${onlyIfNew}`,
+          )
+          .bind(tenantId, shipmentId, caseId, opsCode, reason.problem, now, tenantId, caseId, "escalated_to_ops", tenantId, caseId),
+      });
+    }
 
     // A newer failed attempt means any reattempt verified before it was used.
     const attemptedMs = Date.parse(n.attempted_at);
@@ -209,8 +235,13 @@ export class NdrIngestor {
           .bind(now, now, tenantId, shipmentId, attemptedMs),
       });
     }
-    return { customer: customerId !== null, stmts: out };
+    return { customer: customerId !== null, quarantined: !reason.known, stmts: out };
   }
+}
+
+/** Stable id for a tenant's NDR case (exported for the case service). */
+export function caseIdFor(tenantId: string, ndrId: string): Promise<string> {
+  return did("case", tenantId, ndrId);
 }
 
 /** Stable id for a tenant's brand (exported for webhook/eval paths). */

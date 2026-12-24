@@ -244,6 +244,9 @@ export const CONVERSATION_STATES = [
   "closed_polite",
   "opted_out",
   "human_takeover",
+  // Stage 3: non-outbound conversations created for cases that fail eligibility.
+  "ineligible",
+  "needs_ops_review",
 ] as const;
 export const ConversationStateSchema = z.enum(CONVERSATION_STATES);
 export type ConversationStateName = z.infer<typeof ConversationStateSchema>;

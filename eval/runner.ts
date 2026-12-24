@@ -16,7 +16,7 @@ import { decideReminderTimer, type ReminderState } from "../src/domain/scheduler
 import { FakeClock, istWeekday } from "../src/domain/time/ist";
 import { DEFAULT_BRAND_CONFIG } from "../src/shared/contracts/brand";
 import { FakeTms } from "../test/support/fake-tms";
-import { normalizeReattempt, WRITE_ACTIONS, type GoldConversation } from "./gold";
+import { normalizeReattempt, WRITE_ACTIONS, type GoldConversation } from "./gold-core";
 
 class SpyProvider implements LlmProvider {
   readonly name = "spy(mock)";
@@ -87,7 +87,7 @@ export async function runConversation(g: GoldConversation, startMs: number): Pro
   };
 
   const forbidden: string[] = [];
-  const opened = engine.open(ctx);
+  const opened = await engine.open(ctx);
   let state: EngineState = opened.state;
   let category = "none";
   const perTurnMessages: number[] = [];

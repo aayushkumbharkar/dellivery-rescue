@@ -29,6 +29,14 @@ export class KeyVersionUnavailableError extends Error {
   }
 }
 
+/** R4: a key fingerprint belongs to exactly one tenant; it is never moved or shared silently. */
+export class CredentialTenantConflictError extends Error {
+  override readonly name = "CredentialTenantConflictError";
+  constructor() {
+    super("TMS key is already registered to another tenant");
+  }
+}
+
 export class CredentialDecryptError extends Error {
   override readonly name = "CredentialDecryptError";
   constructor(readonly credentialId: string) {
@@ -99,35 +107,79 @@ export class TmsCredentialStore {
     throw new KeyVersionUnavailableError(version);
   }
 
-  /** Stores a key for a tenant (idempotent by fingerprint). Returns ids only. */
-  async put(tenantId: string, apiKey: string, now: number): Promise<{ id: string; fingerprint: string; created: boolean }> {
+  /**
+   * Stores a key for a tenant, explicitly (idempotent by fingerprint). Returns ids
+   * only; the fingerprint is internal and never leaves the server.
+   *  - activate: make this the tenant's active key (the configured key after a rotation).
+   *  - expiresAt: a TTL (evaluator keys); re-registering extends, never shortens it.
+   * A key already registered to ANOTHER tenant throws CredentialTenantConflictError.
+   */
+  async put(
+    tenantId: string,
+    apiKey: string,
+    now: number,
+    opts: { activate?: boolean; expiresAt?: number | null } = {},
+  ): Promise<{ id: string; fingerprint: string; created: boolean }> {
     if (!apiKey) throw new Error("empty TMS API key");
     const fp = await this.fingerprint(apiKey);
     const existing = await this.db.prepare("SELECT id, tenant_id FROM tms_credentials WHERE key_fingerprint = ?").bind(fp).first<{ id: string; tenant_id: string }>();
     if (existing) {
-      if (existing.tenant_id !== tenantId) throw new Error("TMS key is already registered to another tenant");
+      if (existing.tenant_id !== tenantId) throw new CredentialTenantConflictError();
+      if (opts.expiresAt !== undefined && opts.expiresAt !== null) {
+        await this.db.prepare("UPDATE tms_credentials SET expires_at = MAX(COALESCE(expires_at, 0), ?) WHERE id = ? AND expires_at IS NOT NULL").bind(opts.expiresAt, existing.id).run();
+      }
+      if (opts.activate) await this.activate(tenantId, existing.id, now);
       return { id: existing.id, fingerprint: fp, created: false };
     }
     const id = `cred_${crypto.randomUUID().replaceAll("-", "")}`;
     const v = this.ring.current.version;
     const ct = await encryptField(this.ring.current.keyB64, apiKey, aad(tenantId, fp, v));
     const r = await this.db
-      .prepare("INSERT OR IGNORE INTO tms_credentials (id, tenant_id, key_fingerprint, key_ciphertext, key_version, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(id, tenantId, fp, ct, v, now)
+      .prepare(
+        "INSERT OR IGNORE INTO tms_credentials (id, tenant_id, key_fingerprint, key_ciphertext, key_version, created_at, expires_at, activated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      )
+      .bind(id, tenantId, fp, ct, v, now, opts.expiresAt ?? null, now)
       .run();
-    if ((r.meta.changes ?? 0) === 0) return this.put(tenantId, apiKey, now); // lost a race: re-read
+    if ((r.meta.changes ?? 0) === 0) return this.put(tenantId, apiKey, now, opts); // lost a race: re-read
     return { id, fingerprint: fp, created: true };
   }
 
-  /** Decrypts the tenant's newest non-revoked key. Server-side only. */
+  /** Marks a credential as the tenant's active key (strictly newest activation). */
+  private async activate(tenantId: string, credentialId: string, now: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE tms_credentials SET activated_at = MAX(?, (SELECT COALESCE(MAX(COALESCE(activated_at, created_at)), 0) + 1 FROM tms_credentials WHERE tenant_id = ?2 AND id <> ?3))
+         WHERE tenant_id = ?2 AND id = ?3
+           AND COALESCE(activated_at, created_at) < (SELECT COALESCE(MAX(COALESCE(activated_at, created_at)), 0) FROM tms_credentials WHERE tenant_id = ?2 AND id <> ?3)`,
+      )
+      .bind(now, tenantId, credentialId)
+      .run();
+  }
+
+  /** Decrypts the tenant's active (most recently activated) non-revoked key. Server-side only. */
   async getKey(tenantId: string, now: number = Date.now()): Promise<string | null> {
     const row = await this.db
       .prepare(
         `SELECT id, tenant_id, key_fingerprint, key_ciphertext, key_version FROM tms_credentials
          WHERE tenant_id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-         ORDER BY created_at DESC LIMIT 1`,
+         ORDER BY COALESCE(activated_at, created_at) DESC, created_at DESC LIMIT 1`,
       )
       .bind(tenantId, now)
+      .first<CredRow>();
+    return row ? this.decrypt(row) : null;
+  }
+
+  /**
+   * Decrypts ONE credential of ONE tenant (a conversation's stored reference).
+   * Tenant-scoped: another tenant's credential id returns null. Server-side only.
+   */
+  async getKeyById(tenantId: string, credentialId: string, now: number = Date.now()): Promise<string | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT id, tenant_id, key_fingerprint, key_ciphertext, key_version FROM tms_credentials
+         WHERE tenant_id = ? AND id = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
+      )
+      .bind(tenantId, credentialId, now)
       .first<CredRow>();
     return row ? this.decrypt(row) : null;
   }

@@ -73,13 +73,14 @@ This is an NDR (failed delivery) recovery platform. It runs on Cloudflare Worker
 npm test               # unit + workers (workerd, local D1)
 npm run test:unit
 npm run test:workers
-npm run eval:gold      # 300 gold × 3 clocks (needs data/raw/pilot_pack), fixtures, timing
+npm run eval:gold      # 300 gold × 3 clocks, engine-level AND through the HTTP API (needs data/raw/pilot_pack), fixtures, timing
 npm run test:e2e       # Playwright; starts wrangler dev with .env.example
 npm run typecheck      # 4 tsconfigs: worker, web, node tests, workers tests
 npm run build          # typecheck + vite build + wrangler deploy --dry-run (no deploy)
 npm run dev:api:nosecrets   # config/smoke.env only
 npm run env:check           # .dev.vars by NAME (env:check:live, env:init)
 npm run test:live           # opt-in live sandbox suite (.dev.vars.stage2); writes only synthetic NDRs
+npm run test:live:stage3    # Stage 3 live subset only (evaluator API on synthetic NDRs)
 npm run db:migrate:local
 ```
 
@@ -98,5 +99,6 @@ npm run db:migrate:local
 - Module map, DOs and D1 constraints: `docs/architecture-stage-1.md`
 - TMS behaviour observed live: `docs/tms-sandbox-verification.md`, `docs/tms-integration-addendum.md`
 - Stage 2: `docs/stage-2-decisions.md`, `docs/tms-adapter.md`, `docs/ndr-polling.md`, `docs/tms-operations-runbook.md`, `docs/stage-2-verification.md`
+- Stage 3: `docs/stage-3-decisions.md` (R1–R4, eligibility, reminders, error contract), `docs/competition-evaluation-matrix.md` (evidence levels)
 - Roadmap and next stages: `docs/implementation-roadmap.md` (see "Stage 1 update")
 - Gold interpretation (gold kept separate from policy-normalized expectations): `eval/gold.ts`

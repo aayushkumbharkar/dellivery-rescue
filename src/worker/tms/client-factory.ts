@@ -6,7 +6,8 @@
 import { createLogger } from "../../domain/logging/logger";
 import { HttpTmsClient } from "../../tms/http-client";
 import type { Priority } from "../../tms/rate-gate";
-import { TmsCredentialStore, keyringFromEnv, MissingSecretError } from "../db/tms-credential-store";
+import { deploymentTenantId } from "../config/tenants";
+import { CredentialTenantConflictError, TmsCredentialStore, keyringFromEnv, MissingSecretError } from "../db/tms-credential-store";
 import type { AppEnv } from "../env";
 import { DurableRateGate, keyGateStub } from "./durable-rate-gate";
 
@@ -44,19 +45,43 @@ export async function tmsClientForTenant(env: AppEnv, tenantId: string, priority
   return key ? tmsClientForKey(env, key, priority, deps) : null;
 }
 
+/** A required tenant setting is missing/invalid, or conflicts with stored data (names only). */
+export class TenantConfigError extends Error {
+  override readonly name = "TenantConfigError";
+  constructor(readonly setting: string) {
+    super(`tenant configuration problem: ${setting}`);
+  }
+}
+
 /**
- * The deployment's own TMS tenant, derived from the configured TMS_API_KEY:
- * a deterministic tenant id (from the key fingerprint) and the key stored
- * encrypted. Returns null when no key is configured.
+ * Creates the tenant row if absent. An existing row of a DIFFERENT kind is a
+ * configuration conflict (e.g. EVAL_TENANT_ID naming a production tenant):
+ * refused, never silently reused.
+ */
+export async function ensureTenant(db: D1Database, tenantId: string, kind: "production" | "evaluator", name: string, now: number, setting: string): Promise<void> {
+  await db.prepare("INSERT OR IGNORE INTO tenants (id, kind, name, created_at) VALUES (?, ?, ?, ?)").bind(tenantId, kind, name, now).run();
+  const row = await db.prepare("SELECT kind FROM tenants WHERE id = ?").bind(tenantId).first<{ kind: string }>();
+  if (row?.kind !== kind) throw new TenantConfigError(setting);
+}
+
+/**
+ * The deployment's own TMS tenant (R4). The tenant id is the CONFIGURED
+ * TMS_TENANT_ID — never derived from the key — and the configured key is stored
+ * encrypted and activated for that tenant. Rotating TMS_API_KEY therefore adds a
+ * credential to the SAME tenant; cases, conversations and actions stay attached.
+ * Returns null when no key is configured; throws TenantConfigError (by name) when
+ * the tenant id is missing/invalid or the key is registered to another tenant.
  */
 export async function ensureDeploymentTenant(env: AppEnv, now: number = Date.now()): Promise<string | null> {
   if (!env.TMS_API_KEY) return null;
-  const store = credentialStore(env);
-  const existing = await store.findTenantByKey(env.TMS_API_KEY);
-  if (existing) return existing.tenantId;
-  const fp = await store.fingerprint(env.TMS_API_KEY);
-  const tenantId = `tnt_${fp.slice(0, 24)}`;
-  await env.DB.prepare("INSERT OR IGNORE INTO tenants (id, kind, name, created_at) VALUES (?, 'production', 'Deployment TMS tenant', ?)").bind(tenantId, now).run();
-  await store.put(tenantId, env.TMS_API_KEY, now);
+  const tenantId = deploymentTenantId(env);
+  if (!tenantId) throw new TenantConfigError("TMS_TENANT_ID");
+  await ensureTenant(env.DB, tenantId, "production", "Deployment TMS tenant", now, "TMS_TENANT_ID");
+  try {
+    await credentialStore(env).put(tenantId, env.TMS_API_KEY, now, { activate: true });
+  } catch (e) {
+    if (e instanceof CredentialTenantConflictError) throw new TenantConfigError("TMS_API_KEY");
+    throw e;
+  }
   return tenantId;
 }

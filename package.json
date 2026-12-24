@@ -21,12 +21,14 @@
     "test:unit": "vitest run --project unit",
     "test:workers": "vitest run --project workers",
     "test:e2e": "playwright test",
-    "eval:gold": "vitest run --project eval",
+    "eval:gold": "vitest run --project eval --project eval-api",
     "eval:measure": "vitest run --project eval test/eval/measure.eval.test.ts",
     "env:check": "node scripts/check-env.mjs",
     "env:check:live": "node scripts/check-env.mjs --profile live",
     "env:init": "node scripts/check-env.mjs --init-missing",
-    "test:live": "vitest run --config vitest.live.config.ts"
+    "test:live": "vitest run --config vitest.live.config.ts",
+    "test:live:stage3": "vitest run --config vitest.live.config.ts test/live/stage3.live.test.ts",
+    "test:live:stage3:readonly": "vitest run --config vitest.live.config.ts test/live/stage3-readonly.live.test.ts"
   },
   "dependencies": {
     "hono": "^5.0.5",

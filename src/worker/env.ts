@@ -1,4 +1,5 @@
 /** Worker bindings. Secrets are optional at the type level so /api/ready can report missing ones by NAME. */
+import { tenantConfigProblems } from "./config/tenants";
 import type { ConversationActor } from "./durable/conversation-actor";
 import type { TmsKeyGate } from "./durable/tms-key-gate";
 
@@ -16,6 +17,10 @@ export interface AppEnv {
   TMS_RATE_LIMIT_PER_MINUTE: string;
 
   TMS_API_KEY?: string;
+  /** R4: explicit production tenant id (required with TMS_API_KEY; never derived from the key). */
+  TMS_TENANT_ID?: string;
+  /** R4: explicit evaluator tenant id (required with EVAL_API_ENABLED=true). */
+  EVAL_TENANT_ID?: string;
   DATA_ENCRYPTION_KEY?: string;
   CREDENTIAL_ENCRYPTION_KEY?: string;
   /** Integer >= 1; defaults to 1. Set with CREDENTIAL_ENCRYPTION_KEY_PREVIOUS while rotating. */
@@ -49,5 +54,7 @@ export function configProblems(env: AppEnv): string[] {
   const problems: string[] = REQUIRED_KEY_SECRETS.filter((k) => !isBase64Key32(env[k]));
   if (env.LLM_PROVIDER === "anthropic" && !env.ANTHROPIC_API_KEY) problems.push("ANTHROPIC_API_KEY");
   if (env.LLM_PROVIDER !== "mock" && env.LLM_PROVIDER !== "anthropic") problems.push("LLM_PROVIDER");
+  // R4: explicit tenant identity; readiness fails rather than defaulting a tenant.
+  problems.push(...tenantConfigProblems(env));
   return problems;
 }
