@@ -1,0 +1,272 @@
+/**
+ * D1 migration + constraint tests, run against real local D1 (workerd/miniflare).
+ * Every invariant here is ALSO enforced in application code; the schema is the
+ * last line of defence if application code is wrong.
+ */
+import { env } from "cloudflare:workers";
+import { describe, expect, it } from "vitest";
+
+const DB = () => env.DB;
+const uid = (p: string) => `${p}_${crypto.randomUUID().replaceAll("-", "")}`;
+const NOW = 1_766_480_000_000;
+const HEX64 = (c: string) => c.repeat(64);
+const CT = "v1.aXY=.Y3Q=";
+
+async function run(sql: string, ...args: unknown[]) {
+  return DB().prepare(sql).bind(...args).run();
+}
+
+interface World {
+  tenant: string;
+  brand: string;
+  shipment: string;
+  kase: string;
+}
+
+async function world(kind: "production" | "evaluator" = "production"): Promise<World> {
+  const tenant = uid("t");
+  const brand = uid("b");
+  const shipment = uid("s");
+  const kase = uid("c");
+  await run("INSERT INTO tenants (id, kind, name, created_at) VALUES (?, ?, ?, ?)", tenant, kind, "T", NOW);
+  await run("INSERT INTO brands (id, tenant_id, name, created_at) VALUES (?, ?, ?, ?)", brand, tenant, "Brand", NOW);
+  await run(
+    "INSERT INTO shipments (id, tenant_id, brand_id, awb, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'NDR', ?, ?)",
+    shipment, tenant, brand, uid("AWB"), NOW, NOW,
+  );
+  await run(
+    `INSERT INTO ndr_cases (id, tenant_id, shipment_id, ndr_id, attempt_no, reason_code, attempted_at, source, content_hash, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 1, 'CUSTOMER_NOT_REACHABLE', '2026-12-23T10:00:00+05:30', 'poll', ?, 'open', ?, ?)`,
+    kase, tenant, shipment, uid("NDR"), HEX64("c"), NOW, NOW,
+  );
+  return { tenant, brand, shipment, kase };
+}
+
+let keyN = 0;
+async function action(w: World, type: string, status: string, version = 1, o: { key?: string; hash?: string } = {}) {
+  const id = uid("act");
+  await run(
+    `INSERT INTO shipment_actions (id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash,
+       status, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 'AWB', ?, ?, ?, ?, ?, 'agent', ?, ?)`,
+    id, w.tenant, w.shipment, w.kase, type, version, o.key ?? `dr1-${++keyN}-${uid("k")}`, o.hash ?? HEX64("a"), status, NOW, NOW,
+  );
+  return id;
+}
+
+describe("initial migration", () => {
+  it("creates every required table", async () => {
+    const { results } = await DB().prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all<{ name: string }>();
+    const names = new Set(results.map((r) => r.name));
+    for (const t of [
+      "tenants", "brands", "brand_configs", "users", "customers", "customer_identifiers", "shipments", "ndr_cases",
+      "conversations", "messages", "shipment_actions", "shipment_timeline", "customer_opt_outs", "reminder_jobs",
+      "tms_credentials", "polling_checkpoints", "cost_events", "audit_events",
+    ]) expect(names, t).toContain(t);
+  });
+  it("has an index on AWB", async () => {
+    const r = await DB().prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'shipments_awb'").first();
+    expect(r).not.toBeNull();
+  });
+});
+
+describe("idempotency binding", () => {
+  it("an idempotency key is unique per tenant", async () => {
+    const w = await world();
+    await action(w, "address_update", "verified", 1, { key: "dr1-fixed" });
+    await expect(action(w, "address_update", "verified", 2, { key: "dr1-fixed" })).rejects.toThrow(/UNIQUE/);
+  });
+  it("key -> payload hash binding is immutable", async () => {
+    const w = await world();
+    const id = await action(w, "reattempt", "pending");
+    await expect(run("UPDATE shipment_actions SET payload_hash = ? WHERE id = ?", HEX64("b"), id)).rejects.toThrow(/IDEMPOTENCY_BINDING_IMMUTABLE/);
+    await expect(run("UPDATE shipment_actions SET idempotency_key = 'dr1-other' WHERE id = ?", id)).rejects.toThrow(/IDEMPOTENCY_BINDING_IMMUTABLE/);
+    await run("UPDATE shipment_actions SET status = 'in_flight', attempts = 1 WHERE id = ?", id); // status may progress
+  });
+  it("rejects malformed keys and hashes", async () => {
+    const w = await world();
+    await expect(action(w, "rto", "pending", 1, { key: "raw-key" })).rejects.toThrow(/CHECK/);
+    await expect(action(w, "rto", "pending", 1, { hash: "abc" })).rejects.toThrow(/CHECK/);
+  });
+});
+
+describe("shipment write invariants", () => {
+  it("at most one active/verified reattempt per shipment (new-key duplicate refused)", async () => {
+    const w = await world();
+    await action(w, "reattempt", "verified", 1);
+    await expect(action(w, "reattempt", "pending", 2)).rejects.toThrow(/UNIQUE/);
+  });
+  it("a failed reattempt does not block a new one", async () => {
+    const w = await world();
+    await action(w, "reattempt", "failed", 1);
+    await action(w, "reattempt", "pending", 2);
+  });
+  it("one unresolved action per shipment, but opt-out is never queued", async () => {
+    const w = await world();
+    await action(w, "address_update", "in_flight", 1);
+    await expect(action(w, "payment_mode", "pending", 1)).rejects.toThrow(/UNIQUE/);
+    await action(w, "opt_out", "pending", 1);
+  });
+  it("no action of any type after a verified RTO", async () => {
+    const w = await world();
+    await action(w, "rto", "verified", 1);
+    for (const t of ["reattempt", "address_update", "payment_mode", "opt_out", "rto"]) {
+      await expect(action(w, t, "pending", 9), t).rejects.toThrow(/RTO_TERMINAL/);
+    }
+  });
+  it("shipments.rto_verified_at cannot be cleared, and blocks new actions", async () => {
+    const w = await world();
+    await run("UPDATE shipments SET rto_verified_at = ? WHERE id = ?", NOW, w.shipment);
+    await expect(run("UPDATE shipments SET rto_verified_at = NULL WHERE id = ?", w.shipment)).rejects.toThrow(/RTO_TERMINAL/);
+    await expect(action(w, "reattempt", "pending")).rejects.toThrow(/RTO_TERMINAL/);
+  });
+  it("no non-opt-out write after a verified opt-out", async () => {
+    const w = await world();
+    await action(w, "opt_out", "verified", 1);
+    await expect(action(w, "reattempt", "pending", 1)).rejects.toThrow(/OPTED_OUT/);
+  });
+  it("final statuses are final", async () => {
+    const w = await world();
+    const id = await action(w, "address_update", "verified");
+    await expect(run("UPDATE shipment_actions SET status = 'pending' WHERE id = ?", id)).rejects.toThrow(/ACTION_STATUS_FINAL/);
+  });
+});
+
+describe("append-only timeline and audit", () => {
+  it("timeline rows cannot be updated or deleted", async () => {
+    const w = await world();
+    const r = await run(
+      "INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, event_type, actor, detail_json, at) VALUES (?, ?, ?, 'ndr_ingested', 'system', '{}', ?)",
+      w.tenant, w.shipment, w.kase, NOW,
+    );
+    const id = r.meta.last_row_id;
+    await expect(run("UPDATE shipment_timeline SET actor = 'operator' WHERE id = ?", id)).rejects.toThrow(/APPEND_ONLY/);
+    await expect(run("DELETE FROM shipment_timeline WHERE id = ?", id)).rejects.toThrow(/APPEND_ONLY/);
+  });
+  it("audit rows cannot be updated or deleted", async () => {
+    const w = await world();
+    const r = await run("INSERT INTO audit_events (tenant_id, actor_type, action, at) VALUES (?, 'system', 'test', ?)", w.tenant, NOW);
+    await expect(run("UPDATE audit_events SET action = 'x' WHERE id = ?", r.meta.last_row_id)).rejects.toThrow(/APPEND_ONLY/);
+    await expect(run("DELETE FROM audit_events WHERE id = ?", r.meta.last_row_id)).rejects.toThrow(/APPEND_ONLY/);
+  });
+  it("timeline event types are a closed set", async () => {
+    const w = await world();
+    await expect(
+      run("INSERT INTO shipment_timeline (tenant_id, shipment_id, event_type, actor, at) VALUES (?, ?, 'raw_message', 'system', ?)", w.tenant, w.shipment, NOW),
+    ).rejects.toThrow(/CHECK/);
+  });
+});
+
+describe("opt-out scope (D-2)", () => {
+  const optOut = (w: World, scope: string, contact: string | null, shipment: string | null) =>
+    run(
+      "INSERT INTO customer_opt_outs (id, tenant_id, brand_id, scope, contact_hmac, shipment_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?, 'stop_command', ?)",
+      uid("oo"), w.tenant, w.brand, scope, contact, shipment, NOW,
+    );
+  it("production tenants cannot record shipment-scoped opt-outs", async () => {
+    const w = await world("production");
+    await expect(optOut(w, "shipment", null, w.shipment)).rejects.toThrow(/SHIPMENT_SCOPE_EVALUATOR_ONLY/);
+  });
+  it("evaluator tenants can, once per shipment", async () => {
+    const w = await world("evaluator");
+    await optOut(w, "shipment", null, w.shipment);
+    await expect(optOut(w, "shipment", null, w.shipment)).rejects.toThrow(/UNIQUE/);
+  });
+  it("contact scope is unique per tenant + brand + HMAC and requires an HMAC", async () => {
+    const w = await world();
+    await optOut(w, "contact", HEX64("d"), null);
+    await expect(optOut(w, "contact", HEX64("d"), null)).rejects.toThrow(/UNIQUE/);
+    await expect(optOut(w, "contact", null, null)).rejects.toThrow(/CHECK/);
+    await expect(optOut(w, "contact", "9000012345", null)).rejects.toThrow(/CHECK/); // a plaintext phone is not an HMAC
+  });
+});
+
+describe("conversations, messages, reminders", () => {
+  const conv = (w: World, state = "awaiting_reply", id = uid("conv_0123456789abcdef")) =>
+    run(
+      "INSERT INTO conversations (id, tenant_id, case_id, shipment_id, channel, state, language, created_at, updated_at) VALUES (?, ?, ?, ?, 'chat', ?, 'en', ?, ?)",
+      id, w.tenant, w.kase, w.shipment, state, NOW, NOW,
+    ).then(() => id);
+
+  it("one active conversation per case; closed ones do not count", async () => {
+    const w = await world();
+    await conv(w, "verified_closed");
+    await conv(w);
+    await expect(conv(w)).rejects.toThrow(/UNIQUE/);
+  });
+  it("short (guessable) conversation ids are refused", async () => {
+    const w = await world();
+    await expect(conv(w, "awaiting_reply", "c1")).rejects.toThrow(/CHECK/);
+  });
+  it("at most one reminder per conversation", async () => {
+    const w = await world();
+    const c = await conv(w);
+    await expect(run("UPDATE conversations SET reminder_count = 2 WHERE id = ?", c)).rejects.toThrow(/CHECK/);
+    const job = (kind: string) =>
+      run(
+        "INSERT INTO reminder_jobs (id, tenant_id, conversation_id, kind, due_at, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'scheduled', ?, ?)",
+        uid("rj"), w.tenant, c, kind, NOW, NOW, NOW,
+      );
+    await job("reminder");
+    await job("escalation");
+    await expect(job("reminder")).rejects.toThrow(/UNIQUE/);
+  });
+  it("message bodies must be ciphertext and are immutable; duplicate client ids are refused", async () => {
+    const w = await world();
+    const c = await conv(w);
+    const msg = (body: string, clientId: string | null) =>
+      run(
+        "INSERT INTO messages (id, tenant_id, conversation_id, direction, sender, body_ct, client_message_id, created_at) VALUES (?, ?, ?, 'inbound', 'customer', ?, ?, ?)",
+        uid("m"), w.tenant, c, body, clientId, NOW,
+      );
+    await expect(msg("Flat 707, Sentinel Towers", null)).rejects.toThrow(/CHECK/);
+    await msg(CT, "client-1");
+    await expect(msg(CT, "client-1")).rejects.toThrow(/UNIQUE/);
+    await expect(run("UPDATE messages SET masked_body = 'x' WHERE conversation_id = ?", c)).rejects.toThrow(/MESSAGES_IMMUTABLE/);
+  });
+  it("TMS credentials are stored only as ciphertext + 64-hex fingerprint", async () => {
+    const w = await world();
+    const cred = (ct: string, fp: string) =>
+      run("INSERT INTO tms_credentials (id, tenant_id, key_fingerprint, key_ciphertext, created_at) VALUES (?, ?, ?, ?, ?)", uid("cr"), w.tenant, fp, ct, NOW);
+    await expect(cred("sk_live_plaintext", HEX64("e"))).rejects.toThrow(/CHECK/);
+    await cred(CT, HEX64("e"));
+    await expect(cred(CT, HEX64("e"))).rejects.toThrow(/UNIQUE/);
+  });
+  it("NDR events are deduplicated by ndr_id", async () => {
+    const w = await world();
+    const ndr = (await DB().prepare("SELECT ndr_id FROM ndr_cases WHERE id = ?").bind(w.kase).first<{ ndr_id: string }>())!.ndr_id;
+    await expect(
+      run(
+        `INSERT INTO ndr_cases (id, tenant_id, shipment_id, ndr_id, attempt_no, reason_code, attempted_at, source, content_hash, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 2, 'ADDRESS_ISSUE', 'x', 'webhook', ?, 'open', ?, ?)`,
+        uid("c"), w.tenant, w.shipment, ndr, HEX64("c"), NOW, NOW,
+      ),
+    ).rejects.toThrow(/UNIQUE/);
+  });
+});
+
+describe("tenant isolation", () => {
+  it("the same AWB may exist in two tenants, but only once per tenant", async () => {
+    const a = await world();
+    const b = await world();
+    const ins = (w: World, awb: string) =>
+      run("INSERT INTO shipments (id, tenant_id, brand_id, awb, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'NDR', ?, ?)", uid("s"), w.tenant, w.brand, awb, NOW, NOW);
+    await ins(a, "AWB-SHARED");
+    await ins(b, "AWB-SHARED");
+    await expect(ins(a, "AWB-SHARED")).rejects.toThrow(/UNIQUE/);
+  });
+  it("rows cannot reference another tenant's brand, shipment or case", async () => {
+    const a = await world();
+    const b = await world();
+    await expect(
+      run("INSERT INTO shipments (id, tenant_id, brand_id, awb, status, created_at, updated_at) VALUES (?, ?, ?, 'X', 'NDR', ?, ?)", uid("s"), b.tenant, a.brand, NOW, NOW),
+    ).rejects.toThrow(/FOREIGN KEY/);
+    await expect(action({ ...b, shipment: a.shipment, kase: b.kase }, "reattempt", "pending")).rejects.toThrow(/FOREIGN KEY/);
+    await expect(
+      run(
+        "INSERT INTO conversations (id, tenant_id, case_id, shipment_id, channel, state, language, created_at, updated_at) VALUES (?, ?, ?, ?, 'chat', 'opened', 'en', ?, ?)",
+        uid("conv_0123456789abcdef"), b.tenant, a.kase, b.shipment, NOW, NOW,
+      ),
+    ).rejects.toThrow(/FOREIGN KEY/);
+  });
+});

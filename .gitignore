@@ -1,0 +1,34 @@
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+secrets/
+*.pem
+*.key
+
+# Raw pilot data (contains customer PII) — local only until sharing/PII review
+data/raw/
+reference/source-archives/dellivery_pack_v1.1.zip
+reference/source-archives/dellivery_pack*.zip
+reference/extracted/pilot_pack/
+
+# Eval outputs that may contain conversation text
+eval-output/
+*.local.jsonl
+
+# Tooling
+node_modules/
+dist/
+.wrangler/
+coverage/
+.DS_Store
+Thumbs.db
+
+# Build / local runtime state
+.vite/
+playwright-report/
+test-results/
+*.tsbuildinfo
+worker-configuration.d.ts

@@ -1,0 +1,50 @@
+{
+  "name": "dellivery-rescue",
+  "version": "0.1.0",
+  "private": true,
+  "description": "AI-assisted NDR (failed delivery) resolution for Dellivery: TMS integration, multilingual recovery agent, verified write-back and Ops console.",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "npm run build:web && npm run db:migrate:local && npm run dev:api",
+    "dev:api": "wrangler dev",
+    "dev:api:nosecrets": "wrangler dev --env-file .env.example",
+    "dev:web": "vite --config vite.config.ts",
+    "build": "npm run typecheck && npm run build:web && npm run build:worker",
+    "build:web": "vite build --config vite.config.ts",
+    "build:worker": "wrangler deploy --dry-run --outdir dist/worker",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.workers-test.json --noEmit",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "test": "vitest run --project unit --project workers",
+    "test:unit": "vitest run --project unit",
+    "test:workers": "vitest run --project workers",
+    "test:e2e": "playwright test",
+    "eval:gold": "vitest run --project eval",
+    "eval:measure": "vitest run --project eval test/eval/measure.eval.test.ts"
+  },
+  "dependencies": {
+    "hono": "^5.0.5",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.5",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.177.0"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "workerd@1.20261217.1": true
+  }
+}

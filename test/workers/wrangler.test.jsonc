@@ -1,0 +1,24 @@
+// Test-only Wrangler config. It lives in test/workers/ so Wrangler never loads
+// the repository-root .dev.vars (which holds the sandbox TMS key).
+// Secrets for tests are injected as obviously fake values in vitest.config.ts.
+{
+  "name": "dellivery-rescue-test",
+  "main": "../../src/worker/index.ts",
+  "compatibility_date": "2026-12-17",
+  "d1_databases": [{ "binding": "DB", "database_name": "dellivery-rescue-test", "migrations_dir": "../../migrations" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
+      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] }],
+  "vars": {
+    "APP_ENV": "test",
+    "EVAL_API_ENABLED": "false",
+    "LLM_PROVIDER": "mock",
+    "LLM_MODEL": "claude-haiku-5-5",
+    "TMS_BASE_URL": "http://tms.invalid",
+    "TMS_RATE_LIMIT_PER_MINUTE": "24"
+  }
+}

@@ -1,0 +1,48 @@
+/** Worker bindings. Secrets are optional at the type level so /api/ready can report missing ones by NAME. */
+import type { ConversationActor } from "./durable/conversation-actor";
+import type { TmsKeyGate } from "./durable/tms-key-gate";
+
+export interface AppEnv {
+  DB: D1Database;
+  ASSETS?: Fetcher;
+  TMS_KEY_GATE: DurableObjectNamespace<TmsKeyGate>;
+  CONVERSATION_ACTOR: DurableObjectNamespace<ConversationActor>;
+
+  APP_ENV: string;
+  EVAL_API_ENABLED: string;
+  LLM_PROVIDER: string;
+  LLM_MODEL: string;
+  TMS_BASE_URL: string;
+  TMS_RATE_LIMIT_PER_MINUTE: string;
+
+  TMS_API_KEY?: string;
+  DATA_ENCRYPTION_KEY?: string;
+  CREDENTIAL_ENCRYPTION_KEY?: string;
+  IDENTITY_HMAC_KEY?: string;
+  CHAT_LINK_SECRET?: string;
+  ANTHROPIC_API_KEY?: string;
+}
+
+export const REQUIRED_KEY_SECRETS = ["DATA_ENCRYPTION_KEY", "CREDENTIAL_ENCRYPTION_KEY", "IDENTITY_HMAC_KEY", "CHAT_LINK_SECRET"] as const;
+
+/** The evaluator API exists only when explicitly enabled (exact string "true"). */
+export function evalApiEnabled(env: Pick<AppEnv, "EVAL_API_ENABLED">): boolean {
+  return env.EVAL_API_ENABLED === "true";
+}
+
+function isBase64Key32(v: string | undefined): boolean {
+  if (!v) return false;
+  try {
+    return atob(v).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+/** Names (never values) of secrets that are missing or malformed. */
+export function configProblems(env: AppEnv): string[] {
+  const problems: string[] = REQUIRED_KEY_SECRETS.filter((k) => !isBase64Key32(env[k]));
+  if (env.LLM_PROVIDER === "anthropic" && !env.ANTHROPIC_API_KEY) problems.push("ANTHROPIC_API_KEY");
+  if (env.LLM_PROVIDER !== "mock" && env.LLM_PROVIDER !== "anthropic") problems.push("LLM_PROVIDER");
+  return problems;
+}

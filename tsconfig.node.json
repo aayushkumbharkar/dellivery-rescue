@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2023", "DOM"],
+    "types": ["node", "@cloudflare/vitest-plugin/types"]
+  },
+  "include": ["test/unit", "test/eval", "test/support", "test/e2e", "eval", "src/shared", "src/domain", "src/ai", "src/voice", "src/tms", "*.config.ts"]
+}

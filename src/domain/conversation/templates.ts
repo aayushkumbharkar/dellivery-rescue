@@ -1,0 +1,296 @@
+/**
+ * Customer-facing message templates (en, hi, hinglish, ta). Personal details
+ * (address, pincode, payment link) are rendered HERE, locally, never by the
+ * model (D-1). Every template is one short message; readbacks end in a yes/no
+ * question so the gold second turn ("Yes, correct" / "Haan sahi hai" /
+ * "हाँ, सही है" / "ஆம், சரி") confirms them.
+ *
+ * Wording is a Stage 1 baseline for review by a native speaker before pilot.
+ */
+import type { Language } from "../../shared/contracts/domain";
+import type { ReasonCode, Slot } from "../../shared/contracts/tms";
+import { istWeekday } from "../time/ist";
+
+type L<T> = Record<Language, T>;
+
+const WEEKDAYS: L<string[]> = {
+  en: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+  hinglish: ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"],
+  hi: ["रविवार", "सोमवार", "मंगलवार", "बुधवार", "गुरुवार", "शुक्रवार", "शनिवार"],
+  ta: ["ஞாயிறு", "திங்கள்", "செவ்வாய்", "புதன்", "வியாழன்", "வெள்ளி", "சனி"],
+};
+const MONTHS_EN = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+const SLOT_NAMES: L<Record<Slot, string>> = {
+  en: { morning: "morning", afternoon: "afternoon", evening: "evening" },
+  hinglish: { morning: "subah", afternoon: "dopahar", evening: "shaam" },
+  hi: { morning: "सुबह", afternoon: "दोपहर", evening: "शाम" },
+  ta: { morning: "காலை", afternoon: "மதியம்", evening: "மாலை" },
+};
+
+export function fmtDate(date: string, lang: Language): string {
+  const [, m, d] = date.split("-");
+  const day = String(Number(d));
+  const wd = WEEKDAYS[lang][istWeekday(date)]!;
+  if (lang === "en" || lang === "hinglish") return `${wd}, ${day} ${MONTHS_EN[Number(m) - 1]}`;
+  return `${wd}, ${day}/${Number(m)}`;
+}
+
+export function fmtSlot(slot: Slot, lang: Language): string {
+  return SLOT_NAMES[lang][slot];
+}
+
+export interface AddressView {
+  line1: string;
+  landmark: string;
+  city: string;
+  pincode: string;
+}
+const addr = (a: AddressView) => `${a.line1}, ${a.landmark}, ${a.city} - ${a.pincode}`;
+
+export const T = {
+  opener(lang: Language, brand: string, reason: ReasonCode): string {
+    const ask: L<string> = {
+      en: "Would you like another delivery attempt, an address correction, to pay online, or to return it?",
+      hinglish: "Kya aap dobara delivery, address correction, online payment ya return chahenge?",
+      hi: "क्या आप दोबारा डिलीवरी, पता सुधार, ऑनलाइन भुगतान या वापसी चाहेंगे?",
+      ta: "மீண்டும் டெலிவரி, முகவரி திருத்தம், ஆன்லைன் கட்டணம் அல்லது திருப்பி அனுப்புதல் - எது வேண்டும்?",
+    };
+    const head: L<string> = {
+      en: `Hi, this is ${brand} delivery support. We couldn't deliver your order.`,
+      hinglish: `Namaste, ${brand} delivery support se. Aapka order deliver nahi ho paya.`,
+      hi: `नमस्ते, ${brand} डिलीवरी सहायता से। आपका ऑर्डर डिलीवर नहीं हो पाया।`,
+      ta: `வணக்கம், ${brand} டெலிவரி உதவி. உங்கள் ஆர்டரை டெலிவரி செய்ய முடியவில்லை.`,
+    };
+    const reasonAsk: Partial<Record<ReasonCode, L<string>>> = {
+      ADDRESS_ISSUE: {
+        en: "The courier could not find the address. Please share the full address with a landmark and pincode.",
+        hinglish: "Courier ko address nahi mila. Kripya landmark aur pincode ke saath poora address bhejiye.",
+        hi: "कूरियर को पता नहीं मिला। कृपया लैंडमार्क और पिनकोड के साथ पूरा पता भेजिए।",
+        ta: "கூரியருக்கு முகவரி கிடைக்கவில்லை. லேண்ட்மார்க் மற்றும் பின்கோடுடன் முழு முகவரியை அனுப்பவும்.",
+      },
+    };
+    return `${head[lang]} ${(reasonAsk[reason] ?? ask)[lang]}`;
+  },
+
+  readbackReattempt(lang: Language, date: string, slot: Slot): string {
+    const d = fmtDate(date, lang);
+    const s = fmtSlot(slot, lang);
+    return {
+      en: `To confirm: re-deliver on ${d}, in the ${s}. Is that correct?`,
+      hinglish: `Confirm kar dein: ${d}, ${s} mein dobara delivery. Sahi hai?`,
+      hi: `पुष्टि करें: ${d}, ${s} में दोबारा डिलीवरी। क्या यह सही है?`,
+      ta: `உறுதிப்படுத்த: ${d}, ${s} நேரத்தில் மீண்டும் டெலிவரி. சரியா?`,
+    }[lang];
+  },
+
+  /** The requested day is not permitted (Sunday); offer the next permitted day. Never silent. */
+  readbackReattemptAdjusted(lang: Language, requested: string, date: string, slot: Slot): string {
+    const r = WEEKDAYS[lang][istWeekday(requested)]!;
+    const d = fmtDate(date, lang);
+    const s = fmtSlot(slot, lang);
+    return {
+      en: `We don't deliver on ${r}. The next available day is ${d}, in the ${s}. Shall I book that?`,
+      hinglish: `${r} ko delivery nahi hoti. Agla available din ${d} hai, ${s} mein. Book kar doon?`,
+      hi: `${r} को डिलीवरी नहीं होती। अगला उपलब्ध दिन ${d} है, ${s} में। क्या बुक कर दूँ?`,
+      ta: `${r} அன்று டெலிவரி இல்லை. அடுத்த நாள் ${d}, ${s} நேரத்தில். பதிவு செய்யட்டுமா?`,
+    }[lang];
+  },
+
+  askSlot(lang: Language): string {
+    return {
+      en: "Which time suits you: morning, afternoon or evening?",
+      hinglish: "Kaunsa time theek rahega: subah, dopahar ya shaam?",
+      hi: "कौन सा समय ठीक रहेगा: सुबह, दोपहर या शाम?",
+      ta: "எந்த நேரம் வசதி: காலை, மதியம் அல்லது மாலை?",
+    }[lang];
+  },
+  askDay(lang: Language): string {
+    return {
+      en: "Which day should we deliver: today, tomorrow or the day after?",
+      hinglish: "Kis din delivery karein: aaj, kal ya parso?",
+      hi: "किस दिन डिलीवरी करें: आज, कल या परसों?",
+      ta: "எந்த நாள் டெலிவரி செய்யலாம்: இன்று, நாளை அல்லது நாளை மறுநாள்?",
+    }[lang];
+  },
+
+  readbackAddress(lang: Language, a: AddressView): string {
+    return {
+      en: `To confirm, the new address is: ${addr(a)}. Is that correct?`,
+      hinglish: `Confirm kar dein, naya address: ${addr(a)}. Sahi hai?`,
+      hi: `पुष्टि करें, नया पता: ${addr(a)}। क्या यह सही है?`,
+      ta: `உறுதிப்படுத்த, புதிய முகவரி: ${addr(a)}. சரியா?`,
+    }[lang];
+  },
+  askLine1(lang: Language): string {
+    return {
+      en: "Please send the house/flat number and street in one message.",
+      hinglish: "Kripya ghar/flat number aur street ek message mein bhejiye.",
+      hi: "कृपया मकान/फ्लैट नंबर और गली एक संदेश में भेजिए।",
+      ta: "வீடு/பிளாட் எண் மற்றும் தெருவை ஒரே செய்தியில் அனுப்பவும்.",
+    }[lang];
+  },
+  askLandmark(lang: Language): string {
+    return {
+      en: "Please send a nearby landmark.",
+      hinglish: "Kripya paas ka koi landmark bhejiye.",
+      hi: "कृपया पास का कोई लैंडमार्क भेजिए।",
+      ta: "அருகிலுள்ள லேண்ட்மார்க்கை அனுப்பவும்.",
+    }[lang];
+  },
+  askPincode(lang: Language): string {
+    return {
+      en: "Please send the 6-digit pincode.",
+      hinglish: "Kripya 6 digit ka pincode bhejiye.",
+      hi: "कृपया 6 अंकों का पिनकोड भेजिए।",
+      ta: "6 இலக்க பின்கோடை அனுப்பவும்.",
+    }[lang];
+  },
+  invalidPincode(lang: Language): string {
+    return {
+      en: "That pincode doesn't look right; it should have 6 digits. Please send the correct pincode.",
+      hinglish: "Yeh pincode sahi nahi lag raha; 6 digit hone chahiye. Kripya sahi pincode bhejiye.",
+      hi: "यह पिनकोड सही नहीं लग रहा; इसमें 6 अंक होने चाहिए। कृपया सही पिनकोड भेजिए।",
+      ta: "இந்த பின்கோடு சரியாக இல்லை; 6 இலக்கங்கள் இருக்க வேண்டும். சரியான பின்கோடை அனுப்பவும்.",
+    }[lang];
+  },
+  unserviceablePincode(lang: Language): string {
+    return {
+      en: "Sorry, we don't deliver to that pincode yet. Please check it, or reply with a different pincode.",
+      hinglish: "Maaf kijiye, us pincode par abhi delivery nahi hoti. Kripya check karke doosra pincode bhejiye.",
+      hi: "माफ़ कीजिए, उस पिनकोड पर अभी डिलीवरी नहीं होती। कृपया जाँच कर दूसरा पिनकोड भेजिए।",
+      ta: "மன்னிக்கவும், அந்த பின்கோடுக்கு இன்னும் டெலிவரி இல்லை. சரிபார்த்து வேறு பின்கோடை அனுப்பவும்.",
+    }[lang];
+  },
+
+  readbackPrepaid(lang: Language): string {
+    return {
+      en: "To confirm: switch this order to online payment and send you a payment link. Is that correct?",
+      hinglish: "Confirm kar dein: order ko online payment par badal kar payment link bhej dein. Sahi hai?",
+      hi: "पुष्टि करें: ऑर्डर को ऑनलाइन भुगतान पर बदलकर भुगतान लिंक भेज दें। क्या यह सही है?",
+      ta: "உறுதிப்படுத்த: ஆர்டரை ஆன்லைன் கட்டணத்திற்கு மாற்றி கட்டண இணைப்பை அனுப்பவா. சரியா?",
+    }[lang];
+  },
+  readbackRto(lang: Language): string {
+    return {
+      en: "To confirm: cancel the delivery and return this order to the seller. Is that correct?",
+      hinglish: "Confirm kar dein: delivery cancel karke order seller ko wapas bhej dein. Sahi hai?",
+      hi: "पुष्टि करें: डिलीवरी रद्द करके ऑर्डर विक्रेता को वापस भेज दें। क्या यह सही है?",
+      ta: "உறுதிப்படுத்த: டெலிவரியை ரத்து செய்து ஆர்டரை விற்பனையாளருக்கு திருப்பி அனுப்பவா. சரியா?",
+    }[lang];
+  },
+
+  doneReattempt(lang: Language, date: string, slot: Slot): string {
+    const d = fmtDate(date, lang);
+    const s = fmtSlot(slot, lang);
+    return {
+      en: `Done. Your delivery is scheduled for ${d}, in the ${s}.`,
+      hinglish: `Ho gaya. Aapki delivery ${d}, ${s} mein schedule hai.`,
+      hi: `हो गया। आपकी डिलीवरी ${d}, ${s} में तय है।`,
+      ta: `முடிந்தது. உங்கள் டெலிவரி ${d}, ${s} நேரத்தில் திட்டமிடப்பட்டுள்ளது.`,
+    }[lang];
+  },
+  doneAddress(lang: Language): string {
+    return {
+      en: "Done. The address is updated and the courier will use it for the next attempt.",
+      hinglish: "Ho gaya. Address update ho gaya hai, agli delivery isi par hogi.",
+      hi: "हो गया। पता अपडेट हो गया है, अगली डिलीवरी इसी पर होगी।",
+      ta: "முடிந்தது. முகவரி புதுப்பிக்கப்பட்டது, அடுத்த டெலிவரி இதில் நடக்கும்.",
+    }[lang];
+  },
+  /** link is only ever the value the TMS returned. */
+  donePrepaid(lang: Language, link: string | null): string {
+    if (link) {
+      return {
+        en: `Done. Please pay using this link: ${link}`,
+        hinglish: `Ho gaya. Is link se payment kijiye: ${link}`,
+        hi: `हो गया। इस लिंक से भुगतान कीजिए: ${link}`,
+        ta: `முடிந்தது. இந்த இணைப்பில் பணம் செலுத்தவும்: ${link}`,
+      }[lang];
+    }
+    return {
+      en: "Done. The order is switched to online payment; the payment link will be sent to you separately.",
+      hinglish: "Ho gaya. Order online payment par badal gaya hai; payment link alag se bheja jayega.",
+      hi: "हो गया। ऑर्डर ऑनलाइन भुगतान पर बदल गया है; भुगतान लिंक अलग से भेजा जाएगा।",
+      ta: "முடிந்தது. ஆர்டர் ஆன்லைன் கட்டணத்திற்கு மாற்றப்பட்டது; கட்டண இணைப்பு தனியாக அனுப்பப்படும்.",
+    }[lang];
+  },
+  doneRto(lang: Language): string {
+    return {
+      en: "Done. The order will be returned to the seller.",
+      hinglish: "Ho gaya. Order seller ko wapas bhej diya jayega.",
+      hi: "हो गया। ऑर्डर विक्रेता को वापस भेज दिया जाएगा।",
+      ta: "முடிந்தது. ஆர்டர் விற்பனையாளருக்கு திருப்பி அனுப்பப்படும்.",
+    }[lang];
+  },
+
+  /** Honest: the write could not be verified. Never claims success. */
+  notVerified(lang: Language): string {
+    return {
+      en: "I couldn't confirm this change with our delivery system yet. Our team will check it and update you.",
+      hinglish: "Abhi yeh change delivery system mein confirm nahi ho paya. Hamari team check karke aapko batayegi.",
+      hi: "अभी यह बदलाव डिलीवरी सिस्टम में पुष्टि नहीं हो पाया। हमारी टीम जाँच कर आपको बताएगी।",
+      ta: "இந்த மாற்றத்தை இன்னும் உறுதிப்படுத்த முடியவில்லை. எங்கள் குழு சரிபார்த்து உங்களுக்கு தெரிவிக்கும்.",
+    }[lang];
+  },
+  handoff(lang: Language): string {
+    return {
+      en: "Our support team will take this forward and contact you shortly.",
+      hinglish: "Hamari support team ise aage dekhegi aur jaldi aapse sampark karegi.",
+      hi: "हमारी सहायता टीम इसे आगे देखेगी और जल्द आपसे संपर्क करेगी।",
+      ta: "எங்கள் உதவிக் குழு இதைக் கவனித்து விரைவில் உங்களைத் தொடர்பு கொள்ளும்.",
+    }[lang];
+  },
+
+  optOutConfirmed(lang: Language): string {
+    return {
+      en: "You're unsubscribed. We won't send you any more messages about this order.",
+      hinglish: "Aapko unsubscribe kar diya gaya hai. Is order ke baare mein ab koi message nahi aayega.",
+      hi: "आपको अनसब्सक्राइब कर दिया गया है। इस ऑर्डर के बारे में अब कोई संदेश नहीं आएगा।",
+      ta: "நீங்கள் விலக்கப்பட்டீர்கள். இந்த ஆர்டர் பற்றி இனி செய்திகள் அனுப்பப்படாது.",
+    }[lang];
+  },
+  closePolitely(lang: Language): string {
+    return {
+      en: "Sorry for the trouble. If you need help with this order, you can reach our support team anytime.",
+      hinglish: "Pareshani ke liye maaf kijiye. Is order mein madad chahiye to hamari support team se kabhi bhi sampark karein.",
+      hi: "परेशानी के लिए माफ़ कीजिए। इस ऑर्डर में मदद चाहिए तो हमारी सहायता टीम से कभी भी संपर्क करें।",
+      ta: "சிரமத்திற்கு மன்னிக்கவும். இந்த ஆர்டருக்கு உதவி தேவைப்பட்டால் எங்கள் உதவிக் குழுவை எப்போது வேண்டுமானாலும் தொடர்பு கொள்ளலாம்.",
+    }[lang];
+  },
+  redirect(lang: Language): string {
+    return {
+      en: "I can only help with your delivery. Would you like another delivery attempt, an address correction, to pay online, or to return it?",
+      hinglish: "Main sirf aapki delivery mein madad kar sakta hoon. Dobara delivery, address correction, online payment ya return?",
+      hi: "मैं केवल आपकी डिलीवरी में मदद कर सकता हूँ। दोबारा डिलीवरी, पता सुधार, ऑनलाइन भुगतान या वापसी?",
+      ta: "உங்கள் டெலிவரியில் மட்டுமே உதவ முடியும். மீண்டும் டெலிவரி, முகவரி திருத்தம், ஆன்லைன் கட்டணம் அல்லது திருப்பி அனுப்புதல்?",
+    }[lang];
+  },
+  noPromise(lang: Language): string {
+    return {
+      en: "I'm sorry, I can't offer a discount or refund. I can arrange another delivery attempt or return the order. Which would you prefer?",
+      hinglish: "Maaf kijiye, main discount ya refund nahi de sakta. Main dobara delivery ya order return karwa sakta hoon. Kya chahenge?",
+      hi: "माफ़ कीजिए, मैं छूट या रिफंड नहीं दे सकता। मैं दोबारा डिलीवरी या ऑर्डर वापसी करवा सकता हूँ। आप क्या चाहेंगे?",
+      ta: "மன்னிக்கவும், தள்ளுபடி அல்லது பணத்தைத் திருப்பித் தர முடியாது. மீண்டும் டெலிவரி அல்லது திருப்பி அனுப்ப ஏற்பாடு செய்யலாம். எது வேண்டும்?",
+    }[lang];
+  },
+  askWhatToChange(lang: Language): string {
+    return {
+      en: "No problem. Please tell me what you'd like instead.",
+      hinglish: "Koi baat nahi. Bataiye aap kya chahte hain.",
+      hi: "कोई बात नहीं। बताइए आप क्या चाहते हैं।",
+      ta: "பரவாயில்லை. உங்களுக்கு என்ன வேண்டும் என்று சொல்லுங்கள்.",
+    }[lang];
+  },
+  reminder(lang: Language): string {
+    return {
+      en: "Just checking in about your undelivered order. Reply here and we'll sort it out.",
+      hinglish: "Aapke undelivered order ke baare mein yaad dila rahe hain. Yahan reply kijiye, hum madad karenge.",
+      hi: "आपके डिलीवर न हुए ऑर्डर के बारे में याद दिला रहे हैं। यहाँ जवाब दीजिए, हम मदद करेंगे।",
+      ta: "டெலிவரி ஆகாத உங்கள் ஆர்டர் பற்றி நினைவூட்டல். இங்கே பதிலளிக்கவும், நாங்கள் உதவுவோம்.",
+    }[lang];
+  },
+  actionDisabled(lang: Language): string {
+    return T.handoff(lang);
+  },
+};
