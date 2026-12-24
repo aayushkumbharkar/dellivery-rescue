@@ -40,11 +40,18 @@ Held-out paraphrases (mock): 3/8, failures HLD001, HLD002, HLD003, HLD007, HLD00
 
 | Scenario | Asserted |
 |---|---|
-| Open at start, closed (RTO) before the next message | `200 {"messages":[]}`; no provider call; no write; conversation and case `ineligible` / `NDR_CLOSED`, case `closed`, `tms_status = closed`; reminder job and actor timer cancelled; message stored encrypted (`v1.`, no plaintext, `masked_body` NULL); exactly one `conversation_closed` with reason `ndr_closed_during_conversation`; later messages (incl. STOP) silent, no TMS read, no write, no duplicate event |
+| Open at start, closed (RTO) before the next message | `200 {"messages":[]}`; no provider call; no write; conversation and case `ineligible` / `NDR_CLOSED`, case `closed`, `tms_status = closed`; reminder job and actor timer cancelled; message stored encrypted (`v1.`, no plaintext, `masked_body` NULL); exactly one `conversation_closed` with reason `ndr_closed_during_conversation`; later messages silent, no TMS read, no write, no duplicate event |
 | Closed during a pending reminder, customer writes first | no reminder ever; one closure event; no `reminder_suppressed` |
 | Closed during a pending reminder, reminder fires first | `INELIGIBLE:NDR_CLOSED` once; later message silent; no duplicate events |
-| Closed while a message is being processed (during the provider call) | in-flight readback stands; the confirmation is gated: no write, no provider call |
-| Closed between the gate and the confirmation's write | the executor's fresh read blocks the write; never "Done"; the next message is silent |
+| Closed after the turn's first check, before the reply is committed (during the provider call) — D3-12 | the generated readback is discarded: `{"messages":[]}`, no outbound row, no `readback_sent`; `ineligible` / `NDR_CLOSED` with one `conversation_closed` (`stage: pre_reply`); reminder cancelled; message stored encrypted; next message silent |
+| Same, NDR closed but shipment unchanged / TMS unavailable at the final check | Ops (`NDR_SHIPMENT_CONFLICT`) / `503 TMS_UNAVAILABLE`, nothing persisted, the resend is answered |
+| Closed between the gate and the confirmation's write | the executor's fresh read blocks the write; the handoff reply is discarded; `policy_denied` recorded once; never "Done" |
+| STOP on a closed case — D3-11 | silent; shipment-scope suppression; TMS opt-out written via the executor; one `opt_out_recorded`; no provider call, no recovery write |
+| STOP on a silenced closed case, production scope | contact-scope suppression (tenant + brand + 64-hex HMAC), TMS opt-out written |
+| STOP on a finished conversation (verified booking) | silent; opt-out written; `verified_closed` / `resolved` kept |
+| Duplicate STOP (`STOP`, `STOP`, `stop`) | one confirmation, one suppression row, one TMS opt-out, one `opt_out_recorded` |
+| STOP after a rejected TMS opt-out / during a TMS outage | suppression immediate; the next STOP writes the opt-out; no second confirmation; no reminder afterwards |
+| `stop it` on a closed case | ordinary silent message: no suppression, no write |
 | Finished conversation (verified reattempt closes the NDR) | later message silent; state `verified_closed` and case `resolved` kept; one closure note; no further reads |
 | Closed before a repeated evaluator message | repeats silent and recorded; one closure event |
 | NDR closed but shipment still a plain NDR | `needs_ops_review` / `NDR_SHIPMENT_CONFLICT`; one `escalated_to_ops`; no provider call |

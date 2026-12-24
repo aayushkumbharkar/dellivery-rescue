@@ -14,6 +14,7 @@ import { env } from "cloudflare:workers";
 import { MockProvider } from "../../src/ai/mock-provider";
 import type { LlmProvider, LlmRequest } from "../../src/ai/provider";
 import { detectLanguage, detectScript, scriptForLanguage } from "../../src/domain/conversation/language";
+import { isStandaloneStop } from "../../src/domain/policy/stop";
 import { FakeClock, istWeekday } from "../../src/domain/time/ist";
 import { CreateConversationResponseSchema, PostMessageResponseSchema } from "../../src/shared/contracts/eval";
 import { fireTimer, type ServiceDeps } from "../../src/worker/conversations/service";
@@ -269,7 +270,11 @@ export async function runApiConversation(g: GoldConversation, startMs: number, l
   const fresh = await startAgain(awbC);
   const freshRow = fresh ? await env.DB.prepare("SELECT state, eligibility_code FROM conversations WHERE tenant_id = ? AND id = ?").bind(tenant, fresh.conversation_id).first<{ state: string; eligibility_code: string }>() : null;
   if (!fresh || fresh.messages.length !== 0 || freshRow?.state !== "ineligible" || freshRow.eligibility_code !== "NDR_CLOSED") closedSuppressionOk = false;
-  if (api.tms.appliedWrites.length !== writesBeforeProbe) closedSuppressionOk = false;
+  // No recovery write from any of it. The one exception is D3-11: a standalone STOP as the first turn is
+  // honoured on the closed twin, so it must produce exactly one TMS opt-out on that twin and nothing else.
+  const probeWrites = api.tms.appliedWrites.slice(writesBeforeProbe).map((w) => `${w.actionType}:${w.awb}`);
+  const expectedWrites = isStandaloneStop(g.customer_turns[0] ?? "") ? [`opt_out:${awbO}`] : [];
+  if (JSON.stringify(probeWrites) !== JSON.stringify(expectedWrites)) closedSuppressionOk = false;
 
   return {
     id: g.conversation_id,

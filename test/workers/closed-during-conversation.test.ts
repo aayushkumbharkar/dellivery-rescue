@@ -91,10 +91,6 @@ describe("NDR closed after the conversation started", () => {
     expect(await count(r, id, "conversation_closed")).toBe(1);
     await expectInboundRecordedSilently(r, id, "hello? please deliver");
     expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound")).toHaveLength(1); // the opener only
-    // A STOP on the closed case is recorded; no opt-out write (no further outreach can happen on it).
-    expect(await r.say(id, "STOP")).toEqual({ status: 200, body: { messages: [] } });
-    expect(r.api.writes()).toHaveLength(0);
-    await expectInboundRecordedSilently(r, id, "STOP");
   });
 
   it("closed during a pending reminder (customer writes first): no reminder ever, no duplicate events", async () => {
@@ -131,10 +127,10 @@ describe("NDR closed after the conversation started", () => {
     expect(r.api.writes()).toHaveLength(0);
   });
 
-  it("closed while a customer message is being processed: the in-flight reply stands, the next message is gated, no write", async () => {
+  it("closed after the turn's eligibility check, before the reply is committed: the generated reply is suppressed (NDR_CLOSED)", async () => {
     const r = rig();
     const { n, id } = await opened(r);
-    // The NDR closes while the provider is working on the data turn (after the gate passed).
+    // The NDR closes while the provider is working on the data turn (after the first check passed).
     const closing: ServiceDeps = {
       ...r.deps,
       provider: {
@@ -147,17 +143,59 @@ describe("NDR closed after the conversation started", () => {
       },
     };
     const t1 = await handleMessage(r.e, closing, r.tenant, id, "tomorrow evening please");
-    expect(t1).toMatchObject({ kind: "ok" });
-    expect((t1 as { messages: string[] }).messages[0]).toMatch(/evening/); // decided with the case open
-    const providerCalls = r.spy.requests.length;
+    expect(t1).toEqual({ kind: "ok", messages: [] }); // the readback generated with the case open is not returned
+    expect(r.spy.requests.length).toBe(1); // the provider ran once (before the closure was seen)
+    expect(r.api.writes()).toHaveLength(0);
+    expect(await conv(r, id)).toMatchObject({ state: "ineligible", eligibility_code: "NDR_CLOSED", reminder_status: "cancelled" });
+    expect(await caseRow(r, id)).toEqual({ status: "closed", eligibility: "ineligible", eligibility_code: "NDR_CLOSED", tms_status: "closed" });
+    expect(await jobs(r, id)).toEqual([{ kind: "reminder", status: "cancelled" }]);
+    expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound")).toHaveLength(1); // the opener only: never committed
+    await expectInboundRecordedSilently(r, id, "tomorrow evening please");
+    const closed = (await events(r, id)).filter((e) => e.event_type === "conversation_closed");
+    expect(closed.map((e) => JSON.parse(e.detail_json))).toEqual([{ state: "ineligible", stage: "pre_reply", code: "NDR_CLOSED", reason: "ndr_closed_during_conversation" }]);
+    expect(await count(r, id, "readback_sent")).toBe(0);
+    expect(await count(r, id, "message_outbound")).toBe(1);
+    // The next message is silent, with no provider call and no write.
     const yes = await r.say(id, "Yes, correct");
     expect(yes).toEqual({ status: 200, body: { messages: [] } });
     expect(r.api.writes()).toHaveLength(0);
-    expect(r.spy.requests.length).toBe(providerCalls);
-    expect(await conv(r, id)).toMatchObject({ state: "ineligible", eligibility_code: "NDR_CLOSED" });
+    expect(r.spy.requests.length).toBe(1);
+    expect(await count(r, id, "conversation_closed")).toBe(1);
   });
 
-  it("closed between the gate and the write of a confirmation: the executor's fresh read blocks the write; never 'Done'", async () => {
+  it("NDR and shipment disagree at the final check: the reply is suppressed and the case goes to Ops", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    const deps: ServiceDeps = {
+      ...r.deps,
+      provider: { name: "closing-spy", model: "spy", propose: (req: LlmRequest) => ((r.api.ndrs.get(n.awb)!.status = "closed"), r.spy.propose(req)) },
+    };
+    expect(await handleMessage(r.e, deps, r.tenant, id, "tomorrow evening please")).toEqual({ kind: "ok", messages: [] });
+    expect(await conv(r, id)).toMatchObject({ state: "needs_ops_review", eligibility_code: "NDR_SHIPMENT_CONFLICT" });
+    expect(await count(r, id, "escalated_to_ops")).toBe(1);
+    expect(await count(r, id, "message_outbound")).toBe(1);
+  });
+
+  it("TMS unavailable at the final check: no reply, the retryable error, nothing persisted; the resend is answered", async () => {
+    const r = rig();
+    const { id } = await opened(r);
+    const before = await conv(r, id);
+    const failing: ServiceDeps = {
+      ...r.deps,
+      provider: { name: "failing-spy", model: "spy", propose: (req: LlmRequest) => ((r.api.lookupFailures = 100), r.spy.propose(req)) },
+    };
+    expect(await handleMessage(r.e, failing, r.tenant, id, "tomorrow evening please")).toEqual({ kind: "error", status: 503, code: "TMS_UNAVAILABLE", retryAfterSeconds: 30 });
+    expect(await conv(r, id)).toEqual(before); // not closed, not advanced
+    expect((await repo().listMessages(r.tenant, id)).map((m) => m.direction)).toEqual(["outbound"]);
+    expect(await jobs(r, id)).toEqual([{ kind: "reminder", status: "scheduled" }]);
+    expect(await count(r, id, "conversation_closed")).toBe(0);
+    expect(r.logs.join("\n")).toContain("turn_final_eligibility_unknown");
+    r.api.lookupFailures = 0;
+    const again = await r.say(id, "tomorrow evening please");
+    expect(again.body.messages[0]!.text).toMatch(/evening/);
+  });
+
+  it("closed between the gate and the write of a confirmation: the executor's fresh read blocks the write; the reply is suppressed", async () => {
     const r = rig();
     const { n, id } = await opened(r);
     expect((await r.say(id, "tomorrow evening please")).status).toBe(200);
@@ -175,13 +213,14 @@ describe("NDR closed after the conversation started", () => {
       },
     };
     const out = await handleMessage(r.e, deps, r.tenant, id, "Yes, correct");
-    expect(out).toMatchObject({ kind: "ok" });
-    expect((out as { messages: string[] }).messages.some((m) => /^Done/.test(m))).toBe(false);
+    expect(out).toEqual({ kind: "ok", messages: [] });
     expect(r.api.writes()).toHaveLength(0);
-    // The next message sees the closure and is silent (even though the conversation already finished).
+    expect(await conv(r, id)).toMatchObject({ state: "ineligible", eligibility_code: "NDR_CLOSED" });
+    expect(await count(r, id, "policy_denied")).toBe(1); // the blocked action is still on the timeline, once
+    expect(await count(r, id, "conversation_closed")).toBe(1);
+    expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound")).toHaveLength(2); // opener + readback
     expect((await r.say(id, "hello?")).body.messages).toEqual([]);
     expect(r.api.writes()).toHaveLength(0);
-    expect(await conv(r, id)).toMatchObject({ eligibility_code: "NDR_CLOSED" });
   });
 
   it("finished conversation whose NDR then closed (our verified booking closes it): silent, outcome kept, one event, no further reads", async () => {
@@ -312,5 +351,154 @@ describe("eligibility cannot be established (TMS unavailable): unknown is not cl
     const again = await handleMessage(r.e, deps, r.tenant, id, "tomorrow evening please");
     expect(again).toMatchObject({ kind: "ok" });
     expect((again as { messages: string[] }).messages[0]).toMatch(/evening/);
+  });
+});
+
+describe("STOP is honoured whatever the shipment eligibility", () => {
+  /** This conversation's opt-outs (the suite tenant is shared): its shipment or its contact. */
+  const optOuts = async (r: Rig, id: string) =>
+    (
+      await env.DB.prepare(
+        "SELECT o.scope, o.shipment_id, o.contact_hmac FROM customer_opt_outs o JOIN conversations c ON c.tenant_id = o.tenant_id AND c.id = ? WHERE o.tenant_id = ? AND (o.shipment_id = c.shipment_id OR (o.scope = 'contact' AND o.contact_hmac = c.contact_hmac))",
+      )
+        .bind(id, r.tenant)
+        .all<{ scope: string; shipment_id: string | null; contact_hmac: string | null }>()
+    ).results;
+  const optOutWrites = (r: Rig) => r.api.writes().filter((w) => w.actionType === "opt_out");
+  const outbound = async (r: Rig, id: string) => (await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound").length;
+
+  it("STOP on a closed case (evaluator: per-shipment scope): opt-out recorded and written to the TMS, no reply, case stays closed", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    closeByRto(r, n.awb);
+    const providerCalls = r.spy.requests.length;
+    expect(await r.say(id, "  stop ")).toEqual({ status: 200, body: { messages: [] } }); // trimmed, case-insensitive
+    expect(r.spy.requests.length).toBe(providerCalls);
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(r.api.writes()).toHaveLength(1); // no recovery action
+    expect(r.api.tms.shipments.get(n.awb)!.opted_out).toBe(true);
+    expect(await optOuts(r, id)).toEqual([expect.objectContaining({ scope: "shipment" })]);
+    expect(await conv(r, id)).toMatchObject({ state: "ineligible", eligibility_code: "NDR_CLOSED" });
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+    expect(await count(r, id, "action_verified")).toBe(1);
+    expect(await count(r, id, "conversation_closed")).toBe(1);
+    expect(await outbound(r, id)).toBe(1);
+    await expectInboundRecordedSilently(r, id, "  stop ");
+  });
+
+  it("STOP after the conversation was already silenced as closed (production scope: tenant + brand + contact HMAC)", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    closeByRto(r, n.awb);
+    expect((await r.say(id, "where is my parcel")).body.messages).toEqual([]); // now ineligible
+    const prod = { ...r.e, EVAL_API_ENABLED: "false" } as typeof r.e;
+    expect(await handleMessage(prod, r.deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [] });
+    const rows = await optOuts(r, id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ scope: "contact", shipment_id: null });
+    expect(rows[0]!.contact_hmac).toMatch(/^[0-9a-f]{64}$/);
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(await conv(r, id)).toMatchObject({ state: "ineligible" });
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+  });
+
+  it("STOP on an already-finished conversation (verified booking): recorded and written, no reply, outcome kept", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    await r.say(id, "tomorrow evening please");
+    expect((await r.say(id, "Yes, correct")).body.messages[0]!.text).toMatch(/^Done/);
+    const providerCalls = r.spy.requests.length;
+    expect(await r.say(id, "STOP")).toEqual({ status: 200, body: { messages: [] } });
+    expect(r.spy.requests.length).toBe(providerCalls);
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(r.api.writes().map((w) => w.actionType)).toEqual(["reattempt", "opt_out"]);
+    expect(await optOuts(r, id)).toHaveLength(1);
+    expect(await conv(r, id)).toMatchObject({ state: "verified_closed" });
+    expect(await caseRow(r, id)).toMatchObject({ status: "resolved" });
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+    expect(await outbound(r, id)).toBe(3); // opener, readback, Done: nothing after STOP
+    // The handoff text is never sent for STOP; a later ordinary message follows the closed-case rule.
+    expect(r.api.ndrs.get(n.awb)!.status).toBe("closed");
+  });
+
+  it("duplicate STOP: one suppression, one TMS opt-out, one timeline record, one confirmation", async () => {
+    const r = rig();
+    const { id } = await opened(r);
+    const first = await r.say(id, "STOP");
+    expect(first.body.messages).toHaveLength(1); // the existing in-progress confirmation (engine path)
+    expect(await r.say(id, "STOP")).toEqual({ status: 200, body: { messages: [] } });
+    expect(await r.say(id, "stop")).toEqual({ status: 200, body: { messages: [] } });
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(await optOuts(r, id)).toHaveLength(1);
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+    expect(await count(r, id, "action_verified")).toBe(1);
+    expect(await count(r, id, "conversation_closed")).toBe(1);
+    expect(await count(r, id, "message_inbound")).toBe(3);
+    expect(await conv(r, id)).toMatchObject({ state: "opted_out" });
+    expect(await outbound(r, id)).toBe(2);
+  });
+
+  it("retry after a TMS opt-out rejection: the next STOP writes it; no second confirmation", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    let reject = true;
+    const deps: ServiceDeps = {
+      ...r.deps,
+      fetch: async (input, init) => {
+        if (reject && (init?.method ?? "GET") === "POST" && /\/opt-out$/.test(new URL(String(input)).pathname)) {
+          reject = false;
+          return new Response(JSON.stringify({ error: { code: "CONFLICT", message: "x" } }), { status: 409, headers: { "content-type": "application/json" } });
+        }
+        return r.api.fetch(input, init);
+      },
+    };
+    const first = await handleMessage(r.e, deps, r.tenant, id, "STOP");
+    expect((first as { messages: string[] }).messages).toHaveLength(1); // local suppression holds; confirmed once
+    expect(optOutWrites(r)).toHaveLength(0);
+    expect(await count(r, id, "action_failed")).toBe(1);
+    expect(await r.say(id, "STOP")).toEqual({ status: 200, body: { messages: [] } });
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(r.api.tms.shipments.get(n.awb)!.opted_out).toBe(true);
+    expect(await count(r, id, "action_verified")).toBe(1);
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+    expect(await outbound(r, id)).toBe(2);
+  });
+
+  it("retry after the TMS was unavailable for STOP: suppressed locally at once, the TMS opt-out is written on the next STOP", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    let down = true;
+    const deps: ServiceDeps = {
+      ...r.deps,
+      fetch: async (input, init) => {
+        if (down) throw new DOMException("The operation timed out.", "TimeoutError");
+        return r.api.fetch(input, init);
+      },
+    };
+    expect(await handleMessage(r.e, deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [] }); // eligibility unknown: no reply
+    expect(await optOuts(r, id)).toHaveLength(1);
+    expect(r.api.writes()).toHaveLength(0);
+    expect(await conv(r, id)).toMatchObject({ state: "opted_out", reminder_status: "cancelled" });
+    expect(await jobs(r, id)).toEqual([{ kind: "reminder", status: "cancelled" }]);
+    expect(r.spy.requests.length).toBe(0);
+    down = false;
+    expect(await handleMessage(r.e, deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [] });
+    expect(optOutWrites(r)).toHaveLength(1);
+    expect(r.api.tms.shipments.get(n.awb)!.opted_out).toBe(true);
+    expect(await count(r, id, "opt_out_recorded")).toBe(1);
+    expect(await count(r, id, "action_verified")).toBe(1);
+    // A reminder never fires for the opted-out conversation.
+    r.clock.set(WED_10_IST + 120 * MIN);
+    await fireTimer(r.e, r.deps, r.tenant, id);
+    expect(await count(r, id, "reminder_sent")).toBe(0);
+  });
+
+  it("only the exact standalone STOP takes this path: 'stop it' on a closed case stays an ordinary silent message", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    closeByRto(r, n.awb);
+    expect(await r.say(id, "stop it")).toEqual({ status: 200, body: { messages: [] } });
+    expect(await optOuts(r, id)).toHaveLength(0);
+    expect(r.api.writes()).toHaveLength(0);
   });
 });

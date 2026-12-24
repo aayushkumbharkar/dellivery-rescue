@@ -316,13 +316,19 @@ describe("evaluator API: opt-out, takeover, tenants, credentials", () => {
 describe("evaluator API: privacy boundary (sentinels) and multilingual replies", () => {
   it("no name, phone, address, landmark or PIN reaches the provider, the logs or plaintext D1 columns", async () => {
     const r = rig();
-    const n = r.api.addNdr(
-      r.ndr({
-        customer: { name: SENTINEL.name, phone: SENTINEL.phone, preferred_language: "en" },
-        address: { line1: SENTINEL.line1, landmark: SENTINEL.landmark, city: SENTINEL.city, pincode: SENTINEL.pincode },
-      }),
-    );
-    const s = await r.start(n.awb);
+    const sentinelNdr = () =>
+      r.api.addNdr(
+        r.ndr({
+          customer: { name: SENTINEL.name, phone: SENTINEL.phone, preferred_language: "en" },
+          address: { line1: SENTINEL.line1, landmark: SENTINEL.landmark, city: SENTINEL.city, pincode: SENTINEL.pincode },
+        }),
+      );
+    // Two conversations, each on its own evaluator key: seven back-to-back turns on ONE key exceed
+    // its TMS budget (TMS_RATE_LIMIT_PER_MINUTE=20; each turn reads the NDR and shipment fresh before
+    // and the NDR again before its reply) and would correctly answer 503 TMS_RATE_LIMITED.
+    const key2 = `sk_test_FAKE_${crypto.randomUUID()}`;
+    const convA = (await r.start(sentinelNdr().awb)).body.conversation_id;
+    const convB = (await r.start(sentinelNdr().awb, key2)).body.conversation_id;
     const turns = [
       `This is ${SENTINEL.name}, call me on ${SENTINEL.phone}. Deliver to ${SENTINEL.line1} near ${SENTINEL.landmark}, ${SENTINEL.pincode}`,
       `मेरा नाम ${SENTINEL.name} है, पता ${SENTINEL.line1}, ${SENTINEL.landmark} के पास, पिन ${SENTINEL.pincode}, फ़ोन ${SENTINEL.phone}`,
@@ -333,20 +339,25 @@ describe("evaluator API: privacy boundary (sentinels) and multilingual replies",
       `कल शाम को भेज दीजिए, ${SENTINEL.landmark} के पास, फ़ोन ${SENTINEL.phone}`,
       `I want to pay online. I am ${SENTINEL.name} from ${SENTINEL.city}`,
     ];
-    for (const t of turns) expect((await r.say(s.body.conversation_id, t)).status).toBe(200);
+    for (const [i, t] of turns.entries()) {
+      const res = await r.say(i < 4 ? convA : convB, t);
+      expect({ status: res.status, code: res.body.error?.code ?? null }).toEqual({ status: 200, code: null });
+    }
     expect(r.spy.requests.length).toBeGreaterThan(0);
     expect(findSentinels(JSON.stringify(r.spy.requests))).toEqual([]);
     expect(findSentinels(r.logs.join("\n"))).toEqual([]);
     expect(r.logs.join("\n")).not.toContain(r.key);
+    expect(r.logs.join("\n")).not.toContain(key2);
     const plain = await env.DB.prepare(
       `SELECT c.state, c.language, c.script, c.workflow_stage, c.awaiting_field, c.collected_fields_json, c.reason_code, c.eligibility_code,
               m.masked_body, m.language AS ml, t.detail_json
        FROM conversations c LEFT JOIN messages m ON m.tenant_id = c.tenant_id AND m.conversation_id = c.id
        LEFT JOIN shipment_timeline t ON t.tenant_id = c.tenant_id AND t.conversation_id = c.id
-       WHERE c.tenant_id = ? AND c.id = ?`,
+       WHERE c.tenant_id = ? AND c.id IN (?, ?)`,
     )
-      .bind(r.tenant, s.body.conversation_id)
+      .bind(r.tenant, convA, convB)
       .all();
+    expect(plain.results.length).toBeGreaterThan(0);
     expect(findSentinels(JSON.stringify(plain.results))).toEqual([]);
   });
 

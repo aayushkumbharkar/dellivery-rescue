@@ -30,10 +30,11 @@ import { ConversationEngine, type EngineContext, type EngineState, type TurnResu
 import { scriptForLanguage, detectLanguage } from "../../domain/conversation/language";
 import { T } from "../../domain/conversation/templates";
 import type { TurnToken } from "../../domain/conversation/turn-lock";
-import { ActionExecutor } from "../../domain/ledger/executor";
+import { ActionExecutor, type ExecuteResult } from "../../domain/ledger/executor";
 import { sha256Hex } from "../../domain/ledger/idempotency";
 import { createLogger, scrub, type Logger } from "../../domain/logging/logger";
 import { contactIdentityHmac, normalizePhone, resolveOptOutScope } from "../../domain/optout/scope";
+import { isStandaloneStop } from "../../domain/policy/stop";
 import { decideReminderTimer, type ReminderState } from "../../domain/scheduler/reminder";
 import type { Clock } from "../../domain/time/ist";
 import type { BrandConfig } from "../../shared/contracts/brand";
@@ -239,9 +240,18 @@ function unknownFrom(r: { kind: "rejected"; status: number } | { kind: "rate_lim
   return { kind: "unknown", error: err(503, "TMS_UNAVAILABLE", 30), reason: `${what}_unavailable` };
 }
 
-async function turnEligibility(env: AppEnv, client: TmsClient, conv: ConversationRow, awb: string, config: BrandConfig): Promise<TurnGate> {
+/**
+ * `final` (D3-12, the check immediately before a reply): the same evaluation, but when the fresh
+ * NDR lookup still reports the NDR open, closure cannot be confirmed and the shipment is not
+ * re-read (one extra TMS read per reply instead of two; the turn's first check, moments earlier,
+ * already evaluated everything else). Any other lookup result gets the full evaluation.
+ */
+async function turnEligibility(env: AppEnv, client: TmsClient, conv: ConversationRow, awb: string, config: BrandConfig, o: { final?: boolean } = {}): Promise<TurnGate> {
   const look = await client.lookupNdr(awb);
   if (look.kind === "rejected" || look.kind === "rate_limited" || look.kind === "error") return unknownFrom(look, "ndr");
+  if (o.final && look.kind === "ok" && look.value !== null && look.value.ndr.awb === awb && look.value.status === "open") {
+    return { kind: "decided", result: { eligible: true }, ndrStatus: "open", shipment: null };
+  }
   const sr = await client.getShipment(awb);
   if (sr.kind === "rejected" || sr.kind === "rate_limited" || sr.kind === "error") return unknownFrom(sr, "shipment");
   const sh = shipmentEvidence(sr);
@@ -533,6 +543,120 @@ async function runTurn(
   const inboundOnly = (wall: number) => repo.inboundOnlyHead(conv, lease, wall, now);
   const none = async () => [];
 
+  /** Timeline (and, when verified, the local shipment mirror) for one ActionExecutor result of this turn. */
+  const actionStmts = (ex: ExecuteResult, confirmed: Record<string, unknown> | null, g: CommitGuard): D1PreparedStatement[] => {
+    const kind = ex.outcome === "verified" ? "action_verified" : ex.outcome === "needs_human_review" ? "action_needs_human_review" : ex.outcome === "failed" ? "action_failed" : "policy_denied";
+    const s = [tl(kind, "system", { action_id: ex.actionId ?? null, action_type: ex.actionType, outcome: ex.outcome, code: ex.code ?? null, reconciled: ex.reconciled ?? false }, g)];
+    if (ex.outcome === "verified") s.push(...verifiedShipmentSync(env.DB, tenantId, conv.shipment_id, ex.actionType, confirmed, now, g));
+    return s;
+  };
+
+  /**
+   * D3-11: the exact standalone STOP is honoured whatever the case's eligibility or the
+   * conversation's state. Local suppression first, in the established scope (evaluator:
+   * shipment; production: tenant + brand + contact HMAC), then the TMS opt-out through the
+   * ActionExecutor, which is idempotent: a verified or unresolved opt-out is a no-op without a
+   * TMS call, a failed or deferred one is retried by the next STOP. Never a reply, the provider
+   * or a recovery action. Returns the statements the turn's fenced commit adds.
+   */
+  const applyStop = async (tenantKind: TenantKind | null, client: TmsClient | null, awb: string | null) => {
+    const scope = tenantKind ? resolveOptOutScope({ tenantKind, evalApiEnabled: evalApiEnabled(env) }) : null;
+    if (scope && conv.brand_id && (scope === "shipment" || conv.contact_hmac)) {
+      await new D1SuppressionStore(env.DB, deps.clock).record({ tenantId, brandId: conv.brand_id, scope, contactHmac: conv.contact_hmac ?? "", shipmentId: conv.shipment_id, source: "stop_command" });
+    }
+    const ex =
+      client && awb
+        ? await new ActionExecutor(client, new D1ActionLedger(env.DB, keys(env).data), deps.clock).execute({
+            tenantId,
+            shipmentId: conv.shipment_id,
+            awb,
+            caseId: conv.case_id,
+            actionType: "opt_out",
+            payload: {},
+            createdBy: "agent",
+          })
+        : null;
+    const recorded = await env.DB.prepare("SELECT 1 AS hit FROM shipment_timeline WHERE tenant_id = ? AND conversation_id = ? AND event_type = 'opt_out_recorded' LIMIT 1")
+      .bind(tenantId, conversationId)
+      .first();
+    log.info("turn_stop_honoured", { conversation_id: conversationId, state: conv.state, scope, opt_out_outcome: ex?.outcome ?? null, opt_out_code: ex?.code ?? null });
+    return async (g: CommitGuard): Promise<D1PreparedStatement[]> => [
+      ...(recorded ? [] : [tl("opt_out_recorded", "customer", { scope, source: "opt_out_command" }, g)]),
+      ...(ex && ex.outcome !== "noop" ? actionStmts(ex, null, g) : []),
+    ];
+  };
+
+  /** STOP on an in-progress conversation that gets no reply (eligibility unknown, or the contact already suppressed). */
+  const commitStopInProgress = async (stopStmts: (g: CommitGuard) => Promise<D1PreparedStatement[]>): Promise<TurnOutcome> => {
+    const ok = await commit(
+      (wall) =>
+        repo.fencedHeadStmt(conv, lease, wall, "state = 'opted_out', last_inbound_at = ?, reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?", [now, now]),
+      async (g) => [
+        ...(await stopStmts(g)),
+        guardedUpdate(env.DB, "UPDATE ndr_cases SET status = 'closed', outcome = 'opt_out', updated_at = ? WHERE tenant_id = ? AND id = ?", [now, tenantId, conv.case_id], g),
+        tl("conversation_closed", "system", { state: "opted_out" }, g),
+      ],
+    );
+    return ok ? { kind: "ok", messages: [] } : superseded;
+  };
+
+  /**
+   * D3-10 / D3-12: a confirmed-closed, ineligible or contradictory case found by a fresh check
+   * (stage "turn": before the engine; "pre_reply": after it, immediately before the reply would
+   * be committed). In-progress conversations become ineligible / needs_ops_review (case too);
+   * finished ones keep their final state and case outcome and only record the code. Silent.
+   */
+  const commitIneligible = async (
+    gate: Extract<TurnGate, { kind: "decided" }>,
+    stage: "turn" | "pre_reply",
+    extra: (g: CommitGuard) => Promise<D1PreparedStatement[]>,
+  ): Promise<TurnOutcome> => {
+    const r = gate.result;
+    if (r.eligible) throw new Error("commitIneligible: eligible result");
+    const inProgress = ACTIVE_STATES.has(conv.state);
+    const reason = r.code !== "NDR_CLOSED" ? "ineligible_during_conversation" : inProgress ? "ndr_closed_during_conversation" : "ndr_closed_after_conversation_end";
+    const committed = await commit(
+      (wall) =>
+        inProgress
+          ? repo.fencedHeadStmt(
+              conv,
+              lease,
+              wall,
+              `state = ?, eligibility_code = ?, last_inbound_at = ?,
+               reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?`,
+              [r.disposition, r.code, now, now],
+            )
+          : repo.fencedHeadStmt(conv, lease, wall, "eligibility_code = ?, last_inbound_at = ?, updated_at = ?", [r.code, now, now]),
+      async (g) => [
+        ...(await extra(g)),
+        ...(inProgress ? [caseEligibilityStmt(env.DB, tenantId, conv.case_id, r, now, g)] : []),
+        ...(gate.ndrStatus === "closed"
+          ? [guardedUpdate(env.DB, "UPDATE ndr_cases SET tms_status = 'closed', tms_status_observed_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ?", [now, now, tenantId, conv.case_id], g)]
+          : []),
+        ...(gate.shipment ? [shipmentSyncStmt(env.DB, tenantId, conv.shipment_id, gate.shipment, now, g)] : []),
+        r.disposition === "needs_ops_review"
+          ? tl("escalated_to_ops", "system", { stage, code: r.code, reason }, g)
+          : tl("conversation_closed", "system", { state: inProgress ? "ineligible" : conv.state, stage, code: r.code, reason }, g),
+      ],
+    );
+    if (!committed) return superseded;
+    log.info("turn_case_ineligible", { conversation_id: conversationId, disposition: r.disposition, code: r.code, stage });
+    return { kind: "ok", messages: [] };
+  };
+
+  const stop = isStandaloneStop(text);
+  // 0. D3-11: a standalone STOP anywhere but an in-progress, agent-held conversation (closed,
+  //    ineligible, finished, opted out, taken over): honoured silently, no eligibility read needed.
+  if (stop && !(ACTIVE_STATES.has(conv.state) && token !== null)) {
+    const sctx = await loadTurnContext(env, conv);
+    const skey = conv.credential_id ? await credentialStore(env).getKeyById(tenantId, conv.credential_id, now) : null;
+    if (!skey) log.warn("turn_stop_credential_unavailable", { conversation_id: conversationId });
+    const sclient = skey ? await tmsClientForKey(env, skey, "interactive", deps) : null;
+    const stopStmts = await applyStop(sctx?.tenant_kind ?? null, sclient, sctx?.awb ?? null);
+    if (!(await commit(inboundOnly, stopStmts))) return superseded;
+    return { kind: "ok", messages: [] };
+  }
+
   // 1. No automated reply for non-outbound cases or during a human takeover: record the inbound message only.
   if (NO_AGENT_STATES.has(conv.state) || token === null) {
     if (!(await commit(inboundOnly, none))) return superseded;
@@ -569,40 +693,16 @@ async function runTurn(
   if (ACTIVE_STATES.has(conv.state) || TERMINAL_REPLY_STATES.has(conv.state)) {
     const gate = await turnEligibility(env, client, conv, tctx.awb, config);
     if (gate.kind === "unknown") {
+      log.warn("turn_eligibility_unknown", { conversation_id: conversationId, reason: gate.reason, stop });
+      // D3-11: a STOP does not depend on eligibility; it is honoured, without a reply while eligibility is unknown.
+      if (stop) return commitStopInProgress(await applyStop(tctx.tenant_kind, client, tctx.awb));
       // Unknown is not closed: nothing is persisted, the state is unchanged, the client retries.
-      log.warn("turn_eligibility_unknown", { conversation_id: conversationId, reason: gate.reason });
       return gate.error;
     }
-    if (!gate.result.eligible) {
-      const r = gate.result;
-      const inProgress = ACTIVE_STATES.has(conv.state);
-      const reason = r.code !== "NDR_CLOSED" ? "ineligible_during_conversation" : inProgress ? "ndr_closed_during_conversation" : "ndr_closed_after_conversation_end";
-      const committed = await commit(
-        (wall) =>
-          inProgress
-            ? repo.fencedHeadStmt(
-                conv,
-                lease,
-                wall,
-                `state = ?, eligibility_code = ?, last_inbound_at = ?,
-                 reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?`,
-                [r.disposition, r.code, now, now],
-              )
-            : repo.fencedHeadStmt(conv, lease, wall, "eligibility_code = ?, last_inbound_at = ?, updated_at = ?", [r.code, now, now]),
-        async (g) => [
-          ...(inProgress ? [caseEligibilityStmt(env.DB, tenantId, conv.case_id, r, now, g)] : []),
-          ...(gate.ndrStatus === "closed"
-            ? [guardedUpdate(env.DB, "UPDATE ndr_cases SET tms_status = 'closed', tms_status_observed_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ?", [now, now, tenantId, conv.case_id], g)]
-            : []),
-          ...(gate.shipment ? [shipmentSyncStmt(env.DB, tenantId, conv.shipment_id, gate.shipment, now, g)] : []),
-          r.disposition === "needs_ops_review"
-            ? tl("escalated_to_ops", "system", { stage: "turn", code: r.code, reason }, g)
-            : tl("conversation_closed", "system", { state: inProgress ? "ineligible" : conv.state, stage: "turn", code: r.code, reason }, g),
-        ],
-      );
-      if (!committed) return superseded;
-      log.info("turn_case_ineligible", { conversation_id: conversationId, disposition: r.disposition, code: r.code });
-      return { kind: "ok", messages: [] };
+    if (!gate.result.eligible) return commitIneligible(gate, "turn", stop ? await applyStop(tctx.tenant_kind, client, tctx.awb) : none);
+    // D3-11: a STOP from an already-suppressed contact would get no engine opt-out (and no TMS retry).
+    if (stop && (await new D1SuppressionStore(env.DB, deps.clock).isSuppressed({ tenantId, brandId: conv.brand_id, contactHmac: conv.contact_hmac ?? "", shipmentId: conv.shipment_id }))) {
+      return commitStopInProgress(await applyStop(tctx.tenant_kind, client, tctx.awb));
     }
   }
 
@@ -646,22 +746,39 @@ async function runTurn(
   if (!canSend) meta.state = "human_takeover";
   const stateCt = await repo.encryptState(tenantId, conversationId, { ...res.state, status: meta.state });
   const ex = res.trace.execution;
+  /** What the engine did this turn, independent of whether its reply is sent. */
+  const engineStmts = (g: CommitGuard, replying: boolean): D1PreparedStatement[] => {
+    const stmts: D1PreparedStatement[] = [tl("intent_classified", "agent", { intent: res.trace.intent, category: res.trace.category, llm: res.trace.llm }, g)];
+    if (replying && res.state.status === "awaiting_confirmation" && res.state.pending) stmts.push(tl("readback_sent", "agent", { action_type: res.state.pending.actionType }, g));
+    if (ex) {
+      if (res.trace.intent === "confirm_yes") stmts.push(tl("customer_confirmed", "customer", { action_type: ex.actionType }, g));
+      stmts.push(...actionStmts(ex, prev.pending?.payload ?? null, g));
+    }
+    if (res.trace.category === "opt_out" && (res.trace.intent === "opt_out_command" || res.trace.intent === "opt_out_natural_language")) {
+      stmts.push(tl("opt_out_recorded", "customer", { scope: resolveOptOutScope({ tenantKind: tctx.tenant_kind, evalApiEnabled: evalApiEnabled(env) }), source: res.trace.intent }, g));
+    }
+    return stmts;
+  };
+
+  // 4b. D3-12: a last fresh eligibility check immediately before a reply is committed and returned:
+  //     the NDR may have closed while the turn ran, after the first check. A reply reporting this
+  //     turn's own VERIFIED write is exempt: that write is what closes the NDR (reattempt / RTO),
+  //     and a verified result is the one thing a customer may be told is done.
+  if (messages.length > 0 && ex?.outcome !== "verified") {
+    const last = await turnEligibility(env, client, conv, tctx.awb, config, { final: true });
+    if (last.kind === "unknown") {
+      // No reply while eligibility is unknown; the existing retryable error, nothing persisted.
+      log.warn("turn_final_eligibility_unknown", { conversation_id: conversationId, reason: last.reason, action_outcome: ex?.outcome ?? null });
+      return last.error;
+    }
+    if (!last.result.eligible) return commitIneligible(last, "pre_reply", async (g) => engineStmts(g, false));
+  }
 
   // 5. Fenced commit: state transition, inbound + outbound messages and timeline together, or nothing.
   const committed = await commit(
     (wall) => repo.turnCommitHead(conv, lease, wall, stateCt, meta, now, messages.length > 0),
     async (g) => {
-      const stmts: D1PreparedStatement[] = [tl("intent_classified", "agent", { intent: res.trace.intent, category: res.trace.category, llm: res.trace.llm }, g)];
-      if (res.state.status === "awaiting_confirmation" && res.state.pending) stmts.push(tl("readback_sent", "agent", { action_type: res.state.pending.actionType }, g));
-      if (ex) {
-        if (res.trace.intent === "confirm_yes") stmts.push(tl("customer_confirmed", "customer", { action_type: ex.actionType }, g));
-        const kind = ex.outcome === "verified" ? "action_verified" : ex.outcome === "needs_human_review" ? "action_needs_human_review" : ex.outcome === "failed" ? "action_failed" : "policy_denied";
-        stmts.push(tl(kind, "system", { action_id: ex.actionId ?? null, action_type: ex.actionType, outcome: ex.outcome, code: ex.code ?? null, reconciled: ex.reconciled ?? false }, g));
-        if (ex.outcome === "verified") stmts.push(...verifiedShipmentSync(env.DB, tenantId, conv.shipment_id, ex.actionType, prev.pending?.payload ?? null, now, g));
-      }
-      if (res.trace.category === "opt_out" && (res.trace.intent === "opt_out_command" || res.trace.intent === "opt_out_natural_language")) {
-        stmts.push(tl("opt_out_recorded", "customer", { scope: resolveOptOutScope({ tenantKind: tctx.tenant_kind, evalApiEnabled: evalApiEnabled(env) }), source: res.trace.intent }, g));
-      }
+      const stmts = engineStmts(g, true);
       if (!canSend) stmts.push(tl("policy_denied", "system", { code: "TAKEOVER_DURING_TURN", discarded_messages: res.messages.length }, g));
       if (meta.state !== conv.state) {
         if (meta.state === "escalated") stmts.push(tl("escalated_to_ops", "agent", { code: ex?.code ?? res.trace.category }, g));
