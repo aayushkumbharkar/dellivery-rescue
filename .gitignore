@@ -32,3 +32,6 @@ playwright-report/
 test-results/
 *.tsbuildinfo
 worker-configuration.d.ts
+
+# Local Cloudflare credentials
+.dev.vars*

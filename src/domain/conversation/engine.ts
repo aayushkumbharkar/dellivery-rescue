@@ -351,7 +351,12 @@ export class ConversationEngine {
     if (svc.kind === "ok" && (!svc.value.valid || !svc.value.serviceable)) {
       return fieldRetry(svc.value.valid ? T.unserviceablePincode(lang) : T.invalidPincode(lang));
     }
-    // svc unknown (TMS error): proceed; the TMS write itself rejects an unserviceable PIN.
+    // Contract §5: only an explicit `serviceable: true` permits the write. Unknown -> no write, Ops review.
+    if (svc.kind !== "ok") {
+      state.status = "escalated";
+      state.awaitingField = null;
+      return { state, messages: [T.handoff(lang)], trace: { intent: "address_update", category: "escalate", execution: null, llm } };
+    }
     const address = { line1: d.line1, landmark: d.landmark, city: ctx.customer.address.city, pincode: d.pincode };
     return this.readback(state, { actionType: "address_update", payload: address, category: "address_update" }, T.readbackAddress(lang, address), "address_update", llm);
   }

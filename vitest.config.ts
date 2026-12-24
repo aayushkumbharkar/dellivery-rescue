@@ -39,6 +39,7 @@ export default defineConfig(async () => {
                   CREDENTIAL_ENCRYPTION_KEY: "dGVzdC1jcmVkLWtleS0wMDAwMDAwMDAwMDAwMDAwMDA=",
                   IDENTITY_HMAC_KEY: "dGVzdC1obWFjLWtleS0wMDAwMDAwMDAwMDAwMDAwMDA=",
                   CHAT_LINK_SECRET: "dGVzdC1saW5rLWtleS0wMDAwMDAwMDAwMDAwMDAwMDA=",
+                  WEBHOOK_SECRET: "dGVzdC13ZWJoLWtleS0wMDAwMDAwMDAwMDAwMDAwMDA=",
                 },
               },
             }),

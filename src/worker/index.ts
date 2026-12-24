@@ -1,13 +1,16 @@
 /**
- * Worker entry (Stage 1): health/readiness, flag-gated evaluator routes,
- * Durable Object exports and a no-op scheduled handler.
+ * Worker entry: health/readiness, flag-gated evaluator routes, the TMS webhook
+ * receiver, Durable Object exports and the scheduled handler (Stage 2: NDR
+ * polling + stale-action recovery).
  *
  * Request logs carry method, path and status only — never bodies, headers,
  * query strings or bearer keys.
  */
 import { Hono } from "hono";
 import { configProblems, evalApiEnabled, type AppEnv } from "./env";
+import { runScheduled } from "./jobs/scheduled";
 import { evalRoutes } from "./routes/eval";
+import { webhookRoutes } from "./routes/webhooks";
 
 export { ConversationActor } from "./durable/conversation-actor";
 export { TmsKeyGate } from "./durable/tms-key-gate";
@@ -15,7 +18,7 @@ export { TmsKeyGate } from "./durable/tms-key-gate";
 export const app = new Hono<{ Bindings: AppEnv }>();
 
 app.get("/api/health", (c) =>
-  c.json({ status: "ok", service: "dellivery-rescue", stage: 1, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
+  c.json({ status: "ok", service: "dellivery-rescue", stage: 2, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
 );
 
 app.get("/api/ready", async (c) => {
@@ -42,6 +45,7 @@ app.get("/api/ready", async (c) => {
 });
 
 app.route("/api/eval", evalRoutes);
+app.route("/api/webhooks", webhookRoutes());
 
 app.notFound((c) => c.json({ error: { code: "NOT_FOUND", message: "Not found" } }, 404));
 
@@ -53,8 +57,8 @@ app.onError((err, c) => {
 
 export default {
   fetch: app.fetch,
-  async scheduled(controller: ScheduledController, _env: AppEnv, _ctx: ExecutionContext): Promise<void> {
-    // Stage 1: intentionally a no-op. Stage 2 adds NDR polling (via TmsKeyGate, background priority).
-    console.log(JSON.stringify({ level: "info", event: "cron_noop", cron: controller.cron, stage: 1 }));
+  async scheduled(_controller: ScheduledController, env: AppEnv, ctx: ExecutionContext): Promise<void> {
+    // Stage 2: stale-action recovery + bounded NDR polling (TmsKeyGate, background priority).
+    ctx.waitUntil(runScheduled(env).then(() => undefined));
   },
 } satisfies ExportedHandler<AppEnv>;

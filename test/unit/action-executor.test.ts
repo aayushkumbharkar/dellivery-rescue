@@ -28,7 +28,7 @@ describe("verified write-back", () => {
     const r = await exec.execute(reattempt());
     expect(r).toMatchObject({ outcome: "verified", actionType: "reattempt" });
     expect(tms.appliedWrites).toHaveLength(1);
-    expect(ledger.get(r.actionId!)?.status).toBe("verified");
+    expect(ledger.peek(r.actionId!)?.status).toBe("verified");
   });
   it("each action type verifies its own fields", async () => {
     expect((await exec.execute({ ...base, actionType: "address_update", payload: { line1: "Flat 1, A Road", landmark: "Near B", city: "Mumbai", pincode: "400021" } })).outcome).toBe("verified");
@@ -51,7 +51,7 @@ describe("lost-write-response simulation", () => {
     const writes = tms.requestLog.filter((x) => x.op === "write:reattempt");
     expect(writes).toHaveLength(2);
     expect(tms.appliedWrites).toHaveLength(1);
-    expect(ledger.get(r.actionId!)?.attempts).toBe(2);
+    expect(ledger.peek(r.actionId!)?.attempts).toBe(2);
   });
   it("uncertain write + failed reconciliation read -> needs_human_review, never claimed", async () => {
     tms.injectWriteFault("timeout_before_apply");
@@ -87,7 +87,7 @@ describe("dangerous TMS transitions are blocked locally", () => {
   it("same idempotency key with a conflicting payload is rejected before any network call", async () => {
     const r1 = await exec.execute(reattempt("2026-12-24", "afternoon"));
     const before = tms.requestLog.length;
-    await expect(ledger.assertBinding("t1", ledger.get(r1.actionId!)!.idempotencyKey, "f".repeat(64))).rejects.toThrow(/IDEMPOTENCY|bound/);
+    await expect(ledger.assertBinding("t1", ledger.peek(r1.actionId!)!.idempotencyKey, "f".repeat(64))).rejects.toThrow(/IDEMPOTENCY|bound/);
     expect(tms.requestLog.length).toBe(before);
   });
   it("concurrent confirmed actions on one AWB produce exactly one write", async () => {
@@ -108,5 +108,112 @@ describe("dangerous TMS transitions are blocked locally", () => {
   it("definite 4xx rejection is recorded as failed (e.g. unserviceable PIN)", async () => {
     const r = await exec.execute({ ...base, actionType: "address_update", payload: { line1: "Flat 1, A Road", landmark: "Near B", city: "Mumbai", pincode: "000000" } });
     expect(r).toMatchObject({ outcome: "failed", code: "NOT_SERVICEABLE" });
+  });
+});
+
+describe("Stage 2 ledger semantics", () => {
+  it("every retry of one logical action reuses the exact same idempotency key", async () => {
+    tms.injectWriteFault("server_error_before_apply", "timeout_before_apply");
+    const r = await exec.execute(reattempt());
+    expect(r.outcome).toBe("verified");
+    const keys = tms.requestLog.filter((x) => x.op === "write:reattempt").map((x) => x.key);
+    expect(keys).toHaveLength(3);
+    expect(new Set(keys).size).toBe(1);
+    expect(ledger.peek(r.actionId!)!.attemptsMeta.map((a) => a.outcome)).toEqual(["uncertain", "uncertain", "ok"]);
+  });
+
+  it("429 on a write is definitely-not-applied: retried with the same key after the pause", async () => {
+    tms.injectWriteFault("rate_limited");
+    const r = await exec.execute(reattempt());
+    expect(r.outcome).toBe("verified");
+    expect(ledger.peek(r.actionId!)!.attemptsMeta.map((a) => a.outcome)).toEqual(["rate_limited", "ok"]);
+    expect(tms.appliedWrites).toHaveLength(1);
+  });
+
+  it("verification evidence records field names only, never values", async () => {
+    const r = await exec.execute({ ...base, actionType: "address_update", payload: { line1: "Flat 1, A Road", landmark: "Near B", city: "Mumbai", pincode: "400021" } });
+    const ev = ledger.peek(r.actionId!)!.verification!;
+    expect(ev).toMatchObject({ verified: true, mismatchedFields: [], source: "fresh_read" });
+    const json = JSON.stringify(ev);
+    for (const v of ["Flat 1", "Near B", "400021"]) expect(json).not.toContain(v);
+  });
+
+  it("a verified opt-out does not block completion/reconciliation of an already-running action", async () => {
+    // A reattempt was claimed and applied at the TMS, then the worker died before verifying.
+    const claimed = await ledger.create({
+      ...base, actionType: "reattempt", idempotencyKey: "dr1-crashed", payloadHash: "a".repeat(64), actionVersion: 1,
+      payload: { date: "2026-12-24", slot: "afternoon", note: "Customer confirmed via chat" }, leaseUntil: clock.now() + 1000, now: clock.now(),
+    });
+    await ledger.update(claimed.id, { status: "in_flight", attempts: 1, now: clock.now() });
+    await tms.write("reattempt", "AWB1", claimed.payload, claimed.idempotencyKey);
+    // Customer sends STOP meanwhile.
+    expect((await exec.execute({ ...base, actionType: "opt_out", payload: {} })).outcome).toBe("verified");
+    // Lease expires; recovery reconciles by reading, never by resending.
+    clock.advance(5_000);
+    expect((await ledger.findStale(clock.now(), 10)).map((a) => a.id)).toEqual([claimed.id]);
+    const writesBefore = tms.requestLog.filter((x) => x.op.startsWith("write")).length;
+    const rec = await exec.recover(claimed.id);
+    expect(rec).toMatchObject({ outcome: "verified", reconciled: true });
+    expect(tms.requestLog.filter((x) => x.op.startsWith("write")).length).toBe(writesBefore);
+  });
+
+  it("stale claim whose write never landed is retried with the SAME key", async () => {
+    const claimed = await ledger.create({
+      ...base, actionType: "rto", idempotencyKey: "dr1-stale", payloadHash: "b".repeat(64), actionVersion: 1,
+      payload: { reason: "Customer says not ordered" }, leaseUntil: clock.now() + 1000, now: clock.now(),
+    });
+    clock.advance(5_000);
+    const rec = await exec.recover(claimed.id);
+    expect(rec.outcome).toBe("verified");
+    expect(tms.requestLog.filter((x) => x.op === "write:rto").map((x) => x.key)).toEqual(["dr1-stale"]);
+  });
+
+  it("two workers recovering the same stale action: only one claims it", async () => {
+    const claimed = await ledger.create({
+      ...base, actionType: "rto", idempotencyKey: "dr1-race", payloadHash: "c".repeat(64), actionVersion: 1,
+      payload: { reason: "Customer says not ordered" }, leaseUntil: clock.now() + 1000, now: clock.now(),
+    });
+    clock.advance(5_000);
+    const [a, b] = await Promise.all([exec.recover(claimed.id), exec.recover(claimed.id)]);
+    const outcomes = [a.outcome, b.outcome].sort();
+    expect(outcomes).toEqual(["deferred", "verified"]);
+    expect([a.code, b.code]).toContain("RECOVERY_NOT_CLAIMED");
+    expect(tms.requestLog.filter((x) => x.op === "write:rto")).toHaveLength(1);
+  });
+
+  it("recovery does not steal an action whose lease is still live", async () => {
+    const claimed = await ledger.create({
+      ...base, actionType: "rto", idempotencyKey: "dr1-live", payloadHash: "d".repeat(64), actionVersion: 1,
+      payload: { reason: "r" }, leaseUntil: clock.now() + 60_000, now: clock.now(),
+    });
+    expect(await exec.recover(claimed.id)).toMatchObject({ outcome: "deferred", code: "RECOVERY_NOT_CLAIMED" });
+    expect(tms.requestLog.filter((x) => x.op.startsWith("write"))).toHaveLength(0);
+  });
+
+  it("an opted-out shipment still accepts an operator-initiated RTO", async () => {
+    await exec.execute({ ...base, actionType: "opt_out", payload: {} });
+    expect((await exec.execute({ ...base, actionType: "rto", createdBy: "operator", payload: { reason: "Ops decision" } })).outcome).toBe("verified");
+  });
+
+  it("opt-out can still be recorded after a verified RTO", async () => {
+    await exec.execute({ ...base, actionType: "rto", payload: { reason: "Customer says not ordered" } });
+    expect((await exec.execute({ ...base, actionType: "opt_out", payload: {} })).outcome).toBe("verified");
+  });
+
+  it("a consumed reattempt (courier attempted, new NDR) releases the booking slot; history stays verified", async () => {
+    const first = await exec.execute(reattempt("2026-12-24", "afternoon"));
+    // The 24th attempt failed again: TMS shows a fresh NDR; ingestion consumes the old booking.
+    const s = tms.shipments.get("AWB1")!;
+    s.status = "NDR";
+    s.next_attempt = null;
+    expect(await ledger.consumeReattempts("t1", "s1", clock.now())).toBe(1);
+    const second = await exec.execute(reattempt("2026-12-26", "morning"));
+    expect(second.outcome).toBe("verified");
+    expect(ledger.peek(first.actionId!)!.status).toBe("verified");
+  });
+
+  it("duplicate opt-out requests are a no-op", async () => {
+    await exec.execute({ ...base, actionType: "opt_out", payload: {} });
+    expect((await exec.execute({ ...base, actionType: "opt_out", payload: {} })).outcome).toBe("noop");
   });
 });

@@ -43,13 +43,13 @@ async function world(kind: "production" | "evaluator" = "production"): Promise<W
 }
 
 let keyN = 0;
-async function action(w: World, type: string, status: string, version = 1, o: { key?: string; hash?: string } = {}) {
+async function action(w: World, type: string, status: string, version = 1, o: { key?: string; hash?: string; by?: string } = {}) {
   const id = uid("act");
   await run(
     `INSERT INTO shipment_actions (id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash,
        status, created_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'AWB', ?, ?, ?, ?, ?, 'agent', ?, ?)`,
-    id, w.tenant, w.shipment, w.kase, type, version, o.key ?? `dr1-${++keyN}-${uid("k")}`, o.hash ?? HEX64("a"), status, NOW, NOW,
+     VALUES (?, ?, ?, ?, 'AWB', ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id, w.tenant, w.shipment, w.kase, type, version, o.key ?? `dr1-${++keyN}-${uid("k")}`, o.hash ?? HEX64("a"), status, o.by ?? "agent", NOW, NOW,
   );
   return id;
 }
@@ -61,7 +61,7 @@ describe("initial migration", () => {
     for (const t of [
       "tenants", "brands", "brand_configs", "users", "customers", "customer_identifiers", "shipments", "ndr_cases",
       "conversations", "messages", "shipment_actions", "shipment_timeline", "customer_opt_outs", "reminder_jobs",
-      "tms_credentials", "polling_checkpoints", "cost_events", "audit_events",
+      "tms_credentials", "polling_checkpoints", "cost_events", "audit_events", "webhook_events",
     ]) expect(names, t).toContain(t);
   });
   it("has an index on AWB", async () => {
@@ -107,12 +107,18 @@ describe("shipment write invariants", () => {
     await expect(action(w, "payment_mode", "pending", 1)).rejects.toThrow(/UNIQUE/);
     await action(w, "opt_out", "pending", 1);
   });
-  it("no action of any type after a verified RTO", async () => {
+  it("no recovery action of any type after a verified RTO (operators included)", async () => {
     const w = await world();
     await action(w, "rto", "verified", 1);
-    for (const t of ["reattempt", "address_update", "payment_mode", "opt_out", "rto"]) {
+    for (const t of ["reattempt", "address_update", "payment_mode", "rto"]) {
       await expect(action(w, t, "pending", 9), t).rejects.toThrow(/RTO_TERMINAL/);
+      await expect(action(w, t, "pending", 9, { by: "operator" }), `${t} operator`).rejects.toThrow(/RTO_TERMINAL/);
     }
+  });
+  it("Stage 2: an opt-out can still be recorded after a verified RTO", async () => {
+    const w = await world();
+    await action(w, "rto", "verified", 1);
+    await action(w, "opt_out", "pending", 1);
   });
   it("shipments.rto_verified_at cannot be cleared, and blocks new actions", async () => {
     const w = await world();
@@ -120,10 +126,52 @@ describe("shipment write invariants", () => {
     await expect(run("UPDATE shipments SET rto_verified_at = NULL WHERE id = ?", w.shipment)).rejects.toThrow(/RTO_TERMINAL/);
     await expect(action(w, "reattempt", "pending")).rejects.toThrow(/RTO_TERMINAL/);
   });
-  it("no non-opt-out write after a verified opt-out", async () => {
+  it("no customer/system recovery write after a verified opt-out", async () => {
     const w = await world();
     await action(w, "opt_out", "verified", 1);
-    await expect(action(w, "reattempt", "pending", 1)).rejects.toThrow(/OPTED_OUT/);
+    for (const t of ["reattempt", "address_update", "payment_mode", "rto"]) {
+      await expect(action(w, t, "pending", 1), t).rejects.toThrow(/OPTED_OUT/);
+      await expect(action(w, t, "pending", 1, { by: "system" }), `${t} system`).rejects.toThrow(/OPTED_OUT/);
+    }
+  });
+  it("Stage 2: an operator action is still possible after opt-out", async () => {
+    const w = await world();
+    await action(w, "opt_out", "verified", 1);
+    await action(w, "rto", "pending", 1, { by: "operator" });
+  });
+  it("Stage 2: opt-out does not block completing an already-running action, or status sync", async () => {
+    const w = await world();
+    const running = await action(w, "address_update", "in_flight", 1);
+    await action(w, "opt_out", "verified", 1);
+    await run("UPDATE shipment_actions SET status = 'verified', verified_at = ? WHERE id = ?", NOW, running);
+    await run("UPDATE shipments SET status = 'DELIVERED', opted_out = 1, updated_at = ? WHERE id = ?", NOW, w.shipment);
+    await run("UPDATE ndr_cases SET tms_status = 'closed', tms_status_observed_at = ? WHERE id = ?", NOW, w.kase);
+  });
+  it("Stage 2: a second opt-out action for the same shipment is refused", async () => {
+    const w = await world();
+    await action(w, "opt_out", "verified", 1);
+    await expect(action(w, "opt_out", "pending", 2)).rejects.toThrow(/UNIQUE/);
+  });
+  it("Stage 2: a consumed verified reattempt releases the active-booking slot but stays verified", async () => {
+    const w = await world();
+    const first = await action(w, "reattempt", "verified", 1);
+    await expect(action(w, "reattempt", "pending", 2)).rejects.toThrow(/UNIQUE/);
+    await run("UPDATE shipment_actions SET consumed_at = ? WHERE id = ?", NOW, first);
+    await action(w, "reattempt", "pending", 2);
+    const row = await DB().prepare("SELECT status FROM shipment_actions WHERE id = ?").bind(first).first<{ status: string }>();
+    expect(row?.status).toBe("verified");
+    await expect(run("UPDATE shipment_actions SET consumed_at = NULL WHERE id = ?", first)).rejects.toThrow(/CONSUMED_IMMUTABLE/);
+  });
+  it("Stage 2: a reattempt-scheduled shipment can progress to a later status", async () => {
+    const w = await world();
+    await run("UPDATE shipments SET status = 'REATTEMPT_SCHEDULED' WHERE id = ?", w.shipment);
+    await run("UPDATE shipments SET status = 'DELIVERED' WHERE id = ?", w.shipment);
+  });
+  it("Stage 2: action metadata columns are JSON-checked", async () => {
+    const w = await world();
+    const id = await action(w, "address_update", "pending");
+    await expect(run("UPDATE shipment_actions SET attempts_json = 'nope' WHERE id = ?", id)).rejects.toThrow(/CHECK/);
+    await run("UPDATE shipment_actions SET attempts_json = ?, verification_json = ?, lease_until = ? WHERE id = ?", '[{"n":1}]', '{"checked":["status"]}', NOW, id);
   });
   it("final statuses are final", async () => {
     const w = await world();

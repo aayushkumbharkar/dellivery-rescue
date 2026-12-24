@@ -19,6 +19,6 @@
     "LLM_PROVIDER": "mock",
     "LLM_MODEL": "claude-haiku-5-5",
     "TMS_BASE_URL": "http://tms.invalid",
-    "TMS_RATE_LIMIT_PER_MINUTE": "24"
+    "TMS_RATE_LIMIT_PER_MINUTE": "20"
   }
 }

@@ -197,6 +197,15 @@ describe("address updates", () => {
     expect(r.tms.appliedWrites).toHaveLength(0);
   });
 
+  it("unknown serviceability (TMS pincode check failed) -> no write, honest hand-off (contract §5)", async () => {
+    r.tms.pincodeUnavailable = true;
+    const { state, out } = await converse(r, ctx(), [addrMsg]);
+    expect(out[1]!.messages[0]).toMatch(/support team/);
+    expect(state.status).toBe("escalated");
+    expect(state.pending).toBeNull();
+    expect(r.tms.requestLog.some((x) => x.op.startsWith("write"))).toBe(false);
+  });
+
   it("uncertain multilingual address -> model NOT called, structured capture in the customer's language", async () => {
     const msg = `पता गलत है। ${SENTINEL.line1} ${SENTINEL.landmark} ${SENTINEL.pincode}`; // no cue words: low confidence
     const { out } = await converse(r, ctx({ preferredLanguage: "hi" }), [msg, SENTINEL.line1, SENTINEL.landmark, SENTINEL.pincode, "हाँ, सही है"]);

@@ -25,9 +25,11 @@ export class FakeTms implements TmsPort {
   readonly unserviceable = new Set<string>();
   /** When true every valid 6-digit PIN is serviceable unless listed in `unserviceable`. */
   allServiceable = false;
+  /** Simulates the pincode endpoint failing after transport retries. */
+  pincodeUnavailable = false;
   /** Every APPLIED (non-replayed) write, for double-booking assertions. */
   readonly appliedWrites: Array<{ actionType: ActionType; awb: string; key: string | null }> = [];
-  readonly requestLog: Array<{ op: string; awb?: string }> = [];
+  readonly requestLog: Array<{ op: string; awb?: string; key?: string }> = [];
   private readonly idem = new Map<string, TmsWriteResponse>();
   private readonly writeFaults: Fault[] = [];
   private readonly readFaults: Fault[] = [];
@@ -65,6 +67,7 @@ export class FakeTms implements TmsPort {
 
   async getPincode(pincode: string): Promise<ReadOutcome<TmsPincode>> {
     this.requestLog.push({ op: "getPincode" });
+    if (this.pincodeUnavailable) return { kind: "error", retryable: true, status: 500, code: "INTERNAL" };
     if (!/^\d+$/.test(pincode)) return { kind: "not_found" };
     const valid = /^\d{6}$/.test(pincode);
     return { kind: "ok", value: { pincode, valid, serviceable: valid && this.isServiceable(pincode) } };
@@ -88,7 +91,7 @@ export class FakeTms implements TmsPort {
   }
 
   async write(actionType: ActionType, awb: string, body: Record<string, unknown>, key: string): Promise<WriteOutcome> {
-    this.requestLog.push({ op: `write:${actionType}`, awb });
+    this.requestLog.push({ op: `write:${actionType}`, awb, key });
     const fault = this.writeFaults.shift();
     if (fault === "rate_limited") return { kind: "rate_limited", retryAfterSeconds: 44 };
     if (fault === "timeout_before_apply") return { kind: "uncertain", reason: "timeout" };

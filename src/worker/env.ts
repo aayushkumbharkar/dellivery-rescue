@@ -18,8 +18,13 @@ export interface AppEnv {
   TMS_API_KEY?: string;
   DATA_ENCRYPTION_KEY?: string;
   CREDENTIAL_ENCRYPTION_KEY?: string;
+  /** Integer >= 1; defaults to 1. Set with CREDENTIAL_ENCRYPTION_KEY_PREVIOUS while rotating. */
+  CREDENTIAL_KEY_VERSION?: string;
+  CREDENTIAL_ENCRYPTION_KEY_PREVIOUS?: string;
   IDENTITY_HMAC_KEY?: string;
   CHAT_LINK_SECRET?: string;
+  /** base64 32 bytes; derives per-tenant webhook path tokens. Optional until webhooks are registered. */
+  WEBHOOK_SECRET?: string;
   ANTHROPIC_API_KEY?: string;
 }
 

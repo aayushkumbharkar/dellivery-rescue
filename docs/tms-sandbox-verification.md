@@ -123,3 +123,8 @@ Labels: **[LIVE]** observed · **[DOC]** stated in the docs page only · **[UNK]
 | Q-T11 sandbox NDR | **Resolved**: returns the AWB; created NDRs copy seed #1 |
 | Q-T12 server-side date checks | **Resolved** for the window. Sunday unobservable this week. |
 | New | Does `?awb=` status transition back to open after a later event? Retention of idempotency keys? Is the ordering of new NDRs in the open list stable (for incremental polling)? |
+
+## Stage 2 addendum (2026-12-24, tenant `t0f85c1bb`)
+
+- **Sunday is enforced server-side [LIVE].** A reattempt for Sun 2026-12-27 (inside today..+3) on a synthetic AWB returned `422` with code `SUNDAY`. This resolves the earlier [UNK]. Our policy still blocks Sunday locally first.
+- Full open scan: 40 pages / 2,000 NDRs with 6 random 500s across 46 requests (about 13%), all recovered by bounded retries. No 429 occurred at 20/min. Details: `docs/stage-2-verification.md`.

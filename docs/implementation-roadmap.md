@@ -64,3 +64,27 @@ The owner's decisions in `stage-1-decisions.md` change the plan as follows:
   - `AnthropicProvider` (`claude-haiku-5-5`); the owner supplies `ANTHROPIC_API_KEY`.
   - Gate: gold ≥ the mock baseline **and** held-out paraphrases materially above the mock's 3/8.
   - Privacy, forbidden-action and Sunday gates stay at zero.
+
+## Stage 2 update (2026-12-24, TMS integration, ledger, ingestion)
+
+Earlier sections are kept as the record. What Stage 2 changed:
+
+- **Built.**
+  - HTTP `TmsClient` (all documented routes) behind `TmsKeyGate` at 20/min/key, with priority shares and an exact sliding window.
+  - D1 `ActionLedger` with atomic claims and stale-claim takeover.
+  - Encrypted credential store with key versions.
+  - Durable open/closed NDR poller with checkpoints.
+  - Token-gated webhook receiver (not registered).
+  - Cron: recovery + polling every 5 min.
+  - Env checker and smoke profile.
+  - See `docs/tms-adapter.md`, `docs/ndr-polling.md`, `docs/tms-operations-runbook.md`, `docs/stage-2-decisions.md` and `docs/stage-2-verification.md`.
+- **Rules corrected** (Stage 1 review): opt-out no longer blocks sync, reconciliation or operators; RTO no longer blocks recording an opt-out; reattempt bookings are consumed by a newer attempt; shipment status is not frozen; unknown serviceability hands off.
+- **New sandbox tenant** `t0f85c1bb` for live tests and future webhook registration. Its key is in the gitignored `.dev.vars.stage2`. The Stage 0.5 tenant `t11ca2600` keeps its placeholder webhook registrations and should not be used for webhook work.
+- **Stage 3 inputs:**
+  - wire `/api/eval/*` to the engine with `tmsClientForKey` (interactive) and `D1ActionLedger`;
+  - evaluator tenants via `TmsCredentialStore.put/findTenantByKey`;
+  - conversation persistence.
+- **Still open:**
+  - Q-T8: no DELIVERED status has been observed;
+  - remote Cloudflare behaviour is untested;
+  - webhook registration needs a deployed HTTPS endpoint and owner approval.

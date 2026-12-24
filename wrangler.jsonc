@@ -30,14 +30,14 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] }
   ],
-  // Stage 1: the scheduled handler is a documented no-op; Stage 2/3 implements polling.
-  "triggers": { "crons": ["*/15 * * * *"] },
+  // Stage 2: every 5 min — stale-action recovery + bounded NDR polling (resumable from D1).
+  "triggers": { "crons": ["*/5 * * * *"] },
   "vars": {
     "APP_ENV": "development",
     "EVAL_API_ENABLED": "false",
     "LLM_PROVIDER": "mock",
     "LLM_MODEL": "claude-haiku-5-5",
     "TMS_BASE_URL": "https://d2fx6o52qv8n2b.cloudfront.net",
-    "TMS_RATE_LIMIT_PER_MINUTE": "24"
+    "TMS_RATE_LIMIT_PER_MINUTE": "20"
   }
 }

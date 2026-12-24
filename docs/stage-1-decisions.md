@@ -91,3 +91,7 @@ See `pilot-pack-verification.md`, the "Stage 1 errata" section. In short:
 - There is no romanized Hindi or Tamil in gold.
 - There are no household-purchase mentions in gold.
 - Script detection is "native script wins".
+
+## Stage 2 addendum
+
+Stage 2 corrected several rules above: opt-out scope of blocking, RTO vs opt-out, reattempt consumption, the shipment lifecycle and env loading. The corrections and the new [ASSUMPTION]s are in `docs/stage-2-decisions.md`. The table above is kept unchanged as the Stage 1 record; the Stage 2 document wins where they differ.

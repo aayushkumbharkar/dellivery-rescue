@@ -47,8 +47,11 @@ describe("write guards (application enforces what the TMS does not)", () => {
   });
 
   describe("RTO is terminal", () => {
-    for (const actionType of ["reattempt", "address_update", "payment_mode", "rto", "opt_out"] as const) {
-      it(`${actionType} after verified RTO is refused`, () => {
+    for (const actionType of ["reattempt", "address_update", "payment_mode", "rto"] as const) {
+      it(`${actionType} after verified RTO is refused (any initiator)`, () => {
+        expect(evaluateWriteGuards(input({ actionType, initiator: "operator", local: { ...input().local, verifiedRto: true } }))).toMatchObject({
+          allowed: false, code: "RTO_TERMINAL",
+        });
         expect(evaluateWriteGuards(input({ actionType, local: { ...input().local, verifiedRto: true } }))).toMatchObject({
           allowed: false, code: "RTO_TERMINAL",
         });
@@ -57,6 +60,18 @@ describe("write guards (application enforces what the TMS does not)", () => {
         });
       });
     }
+  });
+
+  it("recording an opt-out is still allowed after RTO (STOP is never blocked)", () => {
+    expect(evaluateWriteGuards(input({ actionType: "opt_out", local: { ...input().local, verifiedRto: true } }))).toEqual({ allowed: true });
+    expect(evaluateWriteGuards(input({ actionType: "opt_out", snapshot: snap({ status: "RTO_CONFIRMED" }) }))).toEqual({ allowed: true });
+  });
+
+  it("opt-out blocks new customer/system recovery writes but not operator actions", () => {
+    for (const initiator of ["agent", "system"] as const) {
+      expect(evaluateWriteGuards(input({ initiator, snapshot: snap({ optedOut: true }) }))).toMatchObject({ allowed: false, code: "OPTED_OUT" });
+    }
+    expect(evaluateWriteGuards(input({ actionType: "rto", initiator: "operator", snapshot: snap({ optedOut: true }) }))).toEqual({ allowed: true });
   });
 
   it("no mutation after opt-out; repeating opt-out is a no-op", () => {

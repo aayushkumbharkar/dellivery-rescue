@@ -46,7 +46,8 @@ export const TmsNdrEventSchema = z.object({
     preferred_language: TmsPreferredLanguageSchema,
   }),
   address: TmsAddressSchema,
-  items: z.array(z.object({ sku: z.string(), name: z.string(), qty: z.number().int() })),
+  /** Not safety-critical: tolerated when absent. */
+  items: z.array(z.object({ sku: z.string(), name: z.string(), qty: z.number().int() })).default([]),
   /** Only present on `GET /v1/ndr?awb=` responses. */
   status: z.enum(["open", "closed"]).optional(),
 });

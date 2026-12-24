@@ -11,7 +11,7 @@ describe("health and readiness", () => {
   it("GET /api/health", async () => {
     const res = await SELF().fetch("http://x/api/health");
     expect(res.status).toBe(200);
-    expect(await res.json()).toMatchObject({ status: "ok", stage: 1, llm_provider: "mock" });
+    expect(await res.json()).toMatchObject({ status: "ok", stage: 2, llm_provider: "mock" });
   });
   it("GET /api/ready checks D1 + config and reports names only", async () => {
     const res = await SELF().fetch("http://x/api/ready");

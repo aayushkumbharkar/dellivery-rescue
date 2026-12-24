@@ -1,29 +1,70 @@
 /**
- * TMS port used by the domain. The real HTTP adapter (Stage 2) is the ONLY
- * module that calls TMS endpoints; it implements this interface, applies the
- * shared per-key limiter, bearer auth, retries for reads and error classification.
+ * TMS port used by the domain. The HTTP adapter (src/tms/http-client.ts) is the
+ * ONLY module that calls TMS endpoints. It applies the shared per-key limiter
+ * (TmsKeyGate), Bearer auth, bounded read retries and error classification.
+ * FakeTms (test/support) implements the same port for domain tests.
  */
 import type { ActionType } from "../shared/contracts/domain";
-import type { TmsPincode, TmsShipment, TmsWriteResponse } from "../shared/contracts/tms";
+import type { TmsNdrEvent, TmsNdrPage, TmsPincode, TmsShipment, TmsWriteResponse } from "../shared/contracts/tms";
+
+/** Sanitized diagnostics: never bodies, keys or customer values. */
+export interface TmsDiag {
+  op: string;
+  attempts: number;
+  status?: number | null;
+  code?: string | null;
+  latencyMs?: number | null;
+  retryAfterSeconds?: number | null;
+  rateWaitMs?: number;
+}
 
 export type ReadOutcome<T> =
-  | { kind: "ok"; value: T }
-  | { kind: "not_found" }
-  | { kind: "error"; retryable: boolean; status: number; code: string | null };
+  | { kind: "ok"; value: T; diag?: TmsDiag }
+  | { kind: "not_found"; diag?: TmsDiag }
+  /** Definite client rejection (4xx other than 404/429), e.g. UNAUTHORIZED. Not retried. */
+  | { kind: "rejected"; status: number; code: string | null; diag?: TmsDiag }
+  /** Still 429 after the retry budget. */
+  | { kind: "rate_limited"; retryAfterSeconds: number; diag?: TmsDiag }
+  /** 5xx / network / timeout after the retry budget. */
+  | { kind: "error"; retryable: boolean; status: number; code: string | null; diag?: TmsDiag }
+  /** 2xx whose body failed validation (a safety-critical field missing). Fails closed. */
+  | { kind: "invalid_response"; diag?: TmsDiag };
 
 export type WriteOutcome =
-  | { kind: "ok"; response: TmsWriteResponse; replayed: boolean }
+  | { kind: "ok"; response: TmsWriteResponse; replayed: boolean; diag?: TmsDiag }
   /** Definite rejection (4xx other than 429): the TMS did not apply the write. */
-  | { kind: "rejected"; status: number; code: string | null }
-  /** 429: definitely not applied; retry after the pause. */
-  | { kind: "rate_limited"; retryAfterSeconds: number }
-  /** Timeout / connection reset / 5xx: the write MAY have been applied. */
-  | { kind: "uncertain"; reason: "timeout" | "server_error" | "network" };
+  | { kind: "rejected"; status: number; code: string | null; diag?: TmsDiag }
+  /** 429: definitely not applied; retry after the pause with the SAME key. */
+  | { kind: "rate_limited"; retryAfterSeconds: number; diag?: TmsDiag }
+  /** Timeout / connection reset / 5xx / unreadable 2xx: the write MAY have been applied. */
+  | { kind: "uncertain"; reason: "timeout" | "server_error" | "network" | "invalid_response"; diag?: TmsDiag };
+
+export type WebhookOutcome =
+  | { kind: "registered"; diag?: TmsDiag }
+  | { kind: "refused"; reason: string }
+  | { kind: "rejected"; status: number; code: string | null; diag?: TmsDiag }
+  | { kind: "rate_limited"; retryAfterSeconds: number; diag?: TmsDiag }
+  | { kind: "uncertain"; reason: "timeout" | "server_error" | "network"; diag?: TmsDiag };
+
+export type NdrListStatus = "open" | "closed";
+
+export interface NdrLookup {
+  ndr: TmsNdrEvent;
+  status: NdrListStatus | null;
+}
 
 export interface TmsPort {
   getShipment(awb: string): Promise<ReadOutcome<TmsShipment>>;
   getPincode(pincode: string): Promise<ReadOutcome<TmsPincode>>;
   write(actionType: ActionType, awb: string, body: Record<string, unknown>, idempotencyKey: string): Promise<WriteOutcome>;
+}
+
+/** Full adapter surface (polling, lookup, webhooks, sandbox). */
+export interface TmsClient extends TmsPort {
+  listNdr(status: NdrListStatus, page: number, perPage?: number): Promise<ReadOutcome<TmsNdrPage & { invalidRecords: number }>>;
+  lookupNdr(awb: string): Promise<ReadOutcome<NdrLookup | null>>;
+  registerWebhook(url: string): Promise<WebhookOutcome>;
+  createSandboxNdr(body: { reason_code: string; language: string; customer_name: string }): Promise<ReadOutcome<TmsNdrEvent>>;
 }
 
 /** Route segment per action (documented + verified). */

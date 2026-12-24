@@ -23,9 +23,9 @@ describe("SlotLimiter: shared per-key budget with reserve-and-return", () => {
 
   it("returns a wait time instead of blocking (Durable Object stays cheap)", () => {
     const lim = new SlotLimiter({ limit: 2, windowMs: 60_000, interactiveReserve: 0 });
-    expect(lim.reserve(1000, "interactive")).toEqual({ at: 1000, waitMs: 0 });
-    expect(lim.reserve(1000, "interactive")).toEqual({ at: 1000, waitMs: 0 });
-    expect(lim.reserve(1000, "interactive")).toEqual({ at: 61_000, waitMs: 60_000 });
+    expect(lim.reserve(1000, "interactive")).toEqual({ at: 1000, waitMs: 0, granted: true });
+    expect(lim.reserve(1000, "interactive")).toEqual({ at: 1000, waitMs: 0, granted: true });
+    expect(lim.reserve(1000, "interactive")).toEqual({ at: 61_000, waitMs: 60_000, granted: true });
   });
 
   it("background traffic cannot consume the interactive reserve", () => {
@@ -40,6 +40,78 @@ describe("SlotLimiter: shared per-key budget with reserve-and-return", () => {
     const lim = new SlotLimiter({ limit: 24, windowMs: 60_000, interactiveReserve: 6 });
     lim.pauseUntil(5000 + 44_000);
     expect(lim.reserve(5000, "interactive").at).toBe(49_000);
+  });
+
+  const STAGE2 = { limit: 20, windowMs: 60_000, interactiveReserve: 5, backgroundFloor: 2 };
+  const maxInAnyWindow = (ts: number[]) => {
+    const s = [...ts].sort((a, b) => a - b);
+    let max = 0;
+    for (let i = 0, j = 0; i < s.length; i++) {
+      while (s[i]! - s[j]! >= 60_000) j++;
+      max = Math.max(max, i - j + 1);
+    }
+    return max;
+  };
+  // Explicit per-test timeout for the two CPU-heavy property checks: ~3 s alone,
+  // over the 5 s default when the unit and workers projects run in parallel (WSL).
+  const PROPERTY_CHECK_TIMEOUT_MS = 30_000;
+
+  it("Stage 2 config: 20/min holds for random mixed-priority bursts (property check)", () => {
+    let seed = 7;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    for (let run = 0; run < 20; run++) {
+      const lim = new SlotLimiter(STAGE2);
+      const ts: number[] = [];
+      let now = 0;
+      for (let i = 0; i < 300; i++) {
+        now += Math.floor(rnd() * 2000);
+        ts.push(lim.reserve(now, rnd() < 0.5 ? "interactive" : "background").at);
+      }
+      expect(maxInAnyWindow(ts)).toBeLessThanOrEqual(20);
+    }
+  }, PROPERTY_CHECK_TIMEOUT_MS);
+
+  it("property: per-priority caps also hold in every window, and grants are never earlier than now", () => {
+    let seed = 99;
+    const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31);
+    for (let run = 0; run < 20; run++) {
+      const lim = new SlotLimiter(STAGE2);
+      const inter: number[] = [];
+      const bg: number[] = [];
+      let now = 0;
+      for (let i = 0; i < 300; i++) {
+        now += Math.floor(rnd() * 1500);
+        const p = rnd() < 0.4 ? "interactive" : "background";
+        const r = lim.reserve(now, p);
+        expect(r.at).toBeGreaterThanOrEqual(now);
+        (p === "interactive" ? inter : bg).push(r.at);
+      }
+      expect(maxInAnyWindow([...inter, ...bg])).toBeLessThanOrEqual(20);
+      expect(maxInAnyWindow(inter)).toBeLessThanOrEqual(18);
+      expect(maxInAnyWindow(bg)).toBeLessThanOrEqual(15);
+    }
+  }, PROPERTY_CHECK_TIMEOUT_MS);
+
+  it("regression: background slots booked in future windows do not block an interactive slot now", () => {
+    const lim = new SlotLimiter(STAGE2);
+    for (let i = 0; i < 40; i++) lim.reserve(0, "background"); // 15 now, 15 at +60 s, 10 at +120 s
+    expect(lim.reserve(1, "interactive").waitMs).toBe(0);
+  });
+
+  it("interactive traffic cannot starve background: polling keeps its floor", () => {
+    const lim = new SlotLimiter(STAGE2);
+    const inter = Array.from({ length: 30 }, () => lim.reserve(0, "interactive"));
+    expect(inter.filter((r) => r.waitMs === 0)).toHaveLength(18);
+    expect(lim.reserve(0, "background").waitMs).toBe(0);
+    expect(lim.reserve(0, "background").waitMs).toBe(0);
+  });
+
+  it("background cannot starve customers: interactive keeps its reserve", () => {
+    const lim = new SlotLimiter(STAGE2);
+    const bg = Array.from({ length: 30 }, () => lim.reserve(0, "background"));
+    expect(bg.filter((r) => r.waitMs === 0)).toHaveLength(15);
+    for (let i = 0; i < 5; i++) expect(lim.reserve(0, "interactive").waitMs).toBe(0);
+    expect(lim.reserve(0, "interactive").waitMs).toBeGreaterThan(0); // the hard total still holds
   });
 
   it("state round-trips for Durable Object persistence", () => {
