@@ -119,8 +119,15 @@ export class FakeTmsApi {
       } catch {
         return done(json(400, { error: { code: "BAD_REQUEST", message: "x" } }));
       }
-      const r = await this.tms.write(actionType, decodeURIComponent(write[1]!), body, rec.idempotencyKey ?? "");
-      if (r.kind === "ok") return done(json(200, r.response, r.replayed ? { "idempotent-replay": "true" } : {}));
+      const awb = decodeURIComponent(write[1]!);
+      const r = await this.tms.write(actionType, awb, body, rec.idempotencyKey ?? "");
+      if (r.kind === "ok") {
+        // As observed live (tms-sandbox-verification §3.5): a reattempt or RTO CLOSES the NDR;
+        // address, payment-mode and opt-out leave it open.
+        const hit = this.ndrs.get(awb);
+        if (hit && (actionType === "reattempt" || actionType === "rto")) hit.status = "closed";
+        return done(json(200, r.response, r.replayed ? { "idempotent-replay": "true" } : {}));
+      }
       if (r.kind === "rejected") return done(json(r.status, { error: { code: r.code ?? "REJECTED", message: "x" } }));
       if (r.kind === "rate_limited") return done(json(429, { error: { code: "RATE_LIMITED", message: "x" } }, { "retry-after": String(r.retryAfterSeconds) }));
       return done(json(503, { error: { code: "UNAVAILABLE", message: "x" } })); // uncertain: the client must reconcile by reading

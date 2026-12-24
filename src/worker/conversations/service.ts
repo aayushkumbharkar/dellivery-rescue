@@ -24,7 +24,7 @@
 import { LlmGateway } from "../../ai/gateway";
 import { MockProvider } from "../../ai/mock-provider";
 import type { LlmProvider } from "../../ai/provider";
-import { evaluateEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
+import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
 import { normalizeReasonCode } from "../../domain/cases/reason";
 import { ConversationEngine, type EngineContext, type EngineState, type TurnResult } from "../../domain/conversation/engine";
 import { scriptForLanguage, detectLanguage } from "../../domain/conversation/language";
@@ -85,6 +85,8 @@ export const DEFAULT_LOCK_WAIT_MS = 20_000;
 export const MAX_MESSAGE_CHARS = 4_000;
 
 const ACTIVE_STATES: ReadonlySet<ConversationStateName> = new Set(["opened", "awaiting_reply", "collecting_fields", "awaiting_confirmation", "executing"]);
+/** Finished conversations the engine still answers (fixed handoff text; never the provider or an action). */
+const TERMINAL_REPLY_STATES: ReadonlySet<ConversationStateName> = new Set(["escalated", "closed_polite", "verified_closed"]);
 const ESCALATABLE_STATES: ReadonlySet<ConversationStateName> = new Set(["opened", "awaiting_reply", "collecting_fields", "awaiting_confirmation"]);
 const NO_AGENT_STATES: ReadonlySet<ConversationStateName> = new Set(["ineligible", "needs_ops_review", "human_takeover"]);
 const CLOSING_INELIGIBLE = new Set(["NDR_CLOSED", "SHIPMENT_RTO", "SHIPMENT_OPTED_OUT", "OPTED_OUT"]);
@@ -134,15 +136,17 @@ function shipmentEvidence(r: Awaited<ReturnType<TmsClient["getShipment"]>>): { e
   return { evidence: { kind: "unavailable" }, value: null };
 }
 
-function shipmentSyncStmt(db: D1Database, tenantId: string, shipmentId: string, s: TmsShipment, now: number): D1PreparedStatement {
+/** Mirror of a fresh shipment read onto the local row. With `g`, only inside a committed fenced batch. */
+function shipmentSyncStmt(db: D1Database, tenantId: string, shipmentId: string, s: TmsShipment, now: number, g?: CommitGuard): D1PreparedStatement {
   const slot = s.next_attempt && (SLOTS as readonly string[]).includes(s.next_attempt.slot) ? s.next_attempt.slot : null;
-  return db
-    .prepare(
-      `UPDATE shipments SET status = ?, payment_mode = ?, opted_out = MAX(opted_out, ?), next_attempt_date = ?, next_attempt_slot = ?, last_read_at = ?, updated_at = ?,
-         rto_verified_at = CASE WHEN ? = 'RTO_CONFIRMED' THEN COALESCE(rto_verified_at, ?) ELSE rto_verified_at END
-       WHERE tenant_id = ? AND id = ?`,
-    )
-    .bind(s.status, s.payment_mode, s.opted_out ? 1 : 0, s.next_attempt?.date ?? null, slot, now, now, s.status, now, tenantId, shipmentId);
+  return guardedUpdate(
+    db,
+    `UPDATE shipments SET status = ?, payment_mode = ?, opted_out = MAX(opted_out, ?), next_attempt_date = ?, next_attempt_slot = ?, last_read_at = ?, updated_at = ?,
+       rto_verified_at = CASE WHEN ? = 'RTO_CONFIRMED' THEN COALESCE(rto_verified_at, ?) ELSE rto_verified_at END
+     WHERE tenant_id = ? AND id = ?`,
+    [s.status, s.payment_mode, s.opted_out ? 1 : 0, s.next_attempt?.date ?? null, slot, now, now, s.status, now, tenantId, shipmentId],
+    g,
+  );
 }
 
 function caseStatusFor(e: EligibilityResult): "in_progress" | "closed" | "needs_ops_review" {
@@ -151,10 +155,13 @@ function caseStatusFor(e: EligibilityResult): "in_progress" | "closed" | "needs_
   return CLOSING_INELIGIBLE.has(e.code) ? "closed" : "needs_ops_review";
 }
 
-function caseEligibilityStmt(db: D1Database, tenantId: string, caseId: string, e: EligibilityResult, now: number): D1PreparedStatement {
-  return db
-    .prepare("UPDATE ndr_cases SET eligibility = ?, eligibility_code = ?, eligibility_checked_at = ?, status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?")
-    .bind(e.eligible ? "eligible" : e.disposition, e.eligible ? null : e.code, now, caseStatusFor(e), now, tenantId, caseId);
+function caseEligibilityStmt(db: D1Database, tenantId: string, caseId: string, e: EligibilityResult, now: number, g?: CommitGuard): D1PreparedStatement {
+  return guardedUpdate(
+    db,
+    "UPDATE ndr_cases SET eligibility = ?, eligibility_code = ?, eligibility_checked_at = ?, status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?",
+    [e.eligible ? "eligible" : e.disposition, e.eligible ? null : e.code, now, caseStatusFor(e), now, tenantId, caseId],
+    g,
+  );
 }
 
 function turnMetadata(s: EngineState, confirmation: ConversationRow["confirmation_status"]): TurnMetadata {
@@ -207,6 +214,51 @@ function buildEngine(env: AppEnv, deps: ServiceDeps, client: TmsClient, config: 
     clock: deps.clock,
     config,
   });
+}
+
+// ---------------------------------------------------------------- turn eligibility gate
+
+/**
+ * Fresh eligibility before every customer message of an in-progress conversation:
+ * fresh NDR lookup + fresh shipment read through the existing TMS adapter, then the
+ * deterministic evaluateTurnEligibility. "unknown" (TMS unavailable / rate-limited /
+ * rejected) is kept distinct from any decision: it closes nothing and the caller answers
+ * with the existing retryable error contract.
+ */
+type TurnGate =
+  | { kind: "decided"; result: EligibilityResult; ndrStatus: "open" | "closed" | null; shipment: TmsShipment | null }
+  | { kind: "unknown"; error: ServiceError; reason: string };
+
+function unknownFrom(r: { kind: "rejected"; status: number } | { kind: "rate_limited"; retryAfterSeconds: number } | { kind: "error" }, what: string): TurnGate {
+  if (r.kind === "rate_limited") return { kind: "unknown", error: err(503, "TMS_RATE_LIMITED", r.retryAfterSeconds), reason: `${what}_rate_limited` };
+  if (r.kind === "rejected") {
+    // The conversation's stored key was refused: never fall back to another key.
+    const e = r.status === 401 || r.status === 403 ? err(503, "CREDENTIAL_UNAVAILABLE") : err(502, "TMS_REJECTED");
+    return { kind: "unknown", error: e, reason: `${what}_rejected` };
+  }
+  return { kind: "unknown", error: err(503, "TMS_UNAVAILABLE", 30), reason: `${what}_unavailable` };
+}
+
+async function turnEligibility(env: AppEnv, client: TmsClient, conv: ConversationRow, awb: string, config: BrandConfig): Promise<TurnGate> {
+  const look = await client.lookupNdr(awb);
+  if (look.kind === "rejected" || look.kind === "rate_limited" || look.kind === "error") return unknownFrom(look, "ndr");
+  const sr = await client.getShipment(awb);
+  if (sr.kind === "rejected" || sr.kind === "rate_limited" || sr.kind === "error") return unknownFrom(sr, "shipment");
+  const sh = shipmentEvidence(sr);
+  const found = look.kind === "ok" && look.value !== null ? look.value : null;
+  const local = await env.DB.prepare("SELECT tms_status FROM ndr_cases WHERE tenant_id = ? AND id = ?").bind(conv.tenant_id, conv.case_id).first<{ tms_status: "open" | "closed" | null }>();
+  const ledger = await new D1ActionLedger(env.DB, keys(env).data).localState(conv.tenant_id, conv.shipment_id);
+  const result = evaluateTurnEligibility({
+    awb,
+    ndr: { awb: found ? found.ndr.awb : awb, reason: normalizeReasonCode(conv.reason_code), status: found ? found.status : null, localStatus: local?.tms_status ?? null },
+    shipment: sh.evidence,
+    contact: { usable: conv.contact_hmac !== null },
+    // Suppression (STOP / opt-out) stays with the engine, which records it as the opted_out state.
+    suppressed: false,
+    local: { verifiedRto: ledger.verifiedRto, verifiedOptOut: ledger.verifiedOptOut },
+    brand: config,
+  });
+  return { kind: "decided", result, ndrStatus: found ? found.status : null, shipment: sh.value };
 }
 
 // ---------------------------------------------------------------- reminder scheduling
@@ -487,15 +539,18 @@ async function runTurn(
     log.info("turn_no_agent", { conversation_id: conversationId, state: conv.state, taken_over: token === null });
     return { kind: "ok", messages: [] };
   }
-  const prev = await repo.decryptState(conv);
+  // A finished conversation whose case was already found closed / ineligible: silent, no TMS read.
+  if (TERMINAL_REPLY_STATES.has(conv.state) && conv.eligibility_code !== null) {
+    if (!(await commit(inboundOnly, none))) return superseded;
+    log.info("turn_no_agent", { conversation_id: conversationId, state: conv.state, code: conv.eligibility_code });
+    return { kind: "ok", messages: [] };
+  }
   const tctx = await loadTurnContext(env, conv);
-  if (!prev || !customer || !tctx || !conv.credential_id || !conv.brand_id || !conv.contact_hmac) {
+  if (!tctx || !conv.credential_id || !conv.brand_id) {
     log.error("turn_context_missing", { conversation_id: conversationId });
     if (!(await commit(inboundOnly, none))) return superseded;
     return err(503, "CONVERSATION_STATE_UNAVAILABLE");
   }
-  // The D1 state column is authoritative (escalation/takeover/eligibility change it outside the engine).
-  prev.status = conv.state;
 
   // 2. The conversation's own credential, decrypted only here, server-side.
   const apiKey = await credentialStore(env).getKeyById(tenantId, conv.credential_id, now);
@@ -506,6 +561,59 @@ async function runTurn(
   }
   const client = await tmsClientForKey(env, apiKey, "interactive", deps);
   const config = await loadActiveBrandConfig(env.DB, tenantId, conv.brand_id);
+
+  // 3. Fresh eligibility before EVERY customer message the agent could answer, BEFORE the engine:
+  //    a case that closed (or became contradictory) since the last turn gets no AI call, no agent
+  //    reply and no action. In-progress conversations become ineligible / needs_ops_review (case
+  //    too); finished ones keep their final state and case outcome and only record the code.
+  if (ACTIVE_STATES.has(conv.state) || TERMINAL_REPLY_STATES.has(conv.state)) {
+    const gate = await turnEligibility(env, client, conv, tctx.awb, config);
+    if (gate.kind === "unknown") {
+      // Unknown is not closed: nothing is persisted, the state is unchanged, the client retries.
+      log.warn("turn_eligibility_unknown", { conversation_id: conversationId, reason: gate.reason });
+      return gate.error;
+    }
+    if (!gate.result.eligible) {
+      const r = gate.result;
+      const inProgress = ACTIVE_STATES.has(conv.state);
+      const reason = r.code !== "NDR_CLOSED" ? "ineligible_during_conversation" : inProgress ? "ndr_closed_during_conversation" : "ndr_closed_after_conversation_end";
+      const committed = await commit(
+        (wall) =>
+          inProgress
+            ? repo.fencedHeadStmt(
+                conv,
+                lease,
+                wall,
+                `state = ?, eligibility_code = ?, last_inbound_at = ?,
+                 reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?`,
+                [r.disposition, r.code, now, now],
+              )
+            : repo.fencedHeadStmt(conv, lease, wall, "eligibility_code = ?, last_inbound_at = ?, updated_at = ?", [r.code, now, now]),
+        async (g) => [
+          ...(inProgress ? [caseEligibilityStmt(env.DB, tenantId, conv.case_id, r, now, g)] : []),
+          ...(gate.ndrStatus === "closed"
+            ? [guardedUpdate(env.DB, "UPDATE ndr_cases SET tms_status = 'closed', tms_status_observed_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ?", [now, now, tenantId, conv.case_id], g)]
+            : []),
+          ...(gate.shipment ? [shipmentSyncStmt(env.DB, tenantId, conv.shipment_id, gate.shipment, now, g)] : []),
+          r.disposition === "needs_ops_review"
+            ? tl("escalated_to_ops", "system", { stage: "turn", code: r.code, reason }, g)
+            : tl("conversation_closed", "system", { state: inProgress ? "ineligible" : conv.state, stage: "turn", code: r.code, reason }, g),
+        ],
+      );
+      if (!committed) return superseded;
+      log.info("turn_case_ineligible", { conversation_id: conversationId, disposition: r.disposition, code: r.code });
+      return { kind: "ok", messages: [] };
+    }
+  }
+
+  const prev = await repo.decryptState(conv);
+  if (!prev || !customer || !conv.contact_hmac) {
+    log.error("turn_context_missing", { conversation_id: conversationId });
+    if (!(await commit(inboundOnly, none))) return superseded;
+    return err(503, "CONVERSATION_STATE_UNAVAILABLE");
+  }
+  // The D1 state column is authoritative (escalation/takeover/eligibility change it outside the engine).
+  prev.status = conv.state;
   const engine = buildEngine(env, deps, client, config, provider);
   const ctx: EngineContext = {
     conversationRef: await modelRef(conversationId),
@@ -810,7 +918,10 @@ async function recheckEligibility(env: AppEnv, deps: ServiceDeps, conv: Conversa
   if (lookStatus === "closed") await env.DB.prepare("UPDATE ndr_cases SET tms_status = 'closed', tms_status_observed_at = ?, updated_at = ? WHERE tenant_id = ? AND id = ?").bind(now, now, conv.tenant_id, conv.case_id).run();
   const ledger = new D1ActionLedger(env.DB, keys(env).data);
   const local = await ledger.localState(conv.tenant_id, conv.shipment_id);
-  return evaluateEligibility({
+  // Mid-conversation: NDR/shipment disagreement goes to Ops (evaluateTurnEligibility). An
+  // unreadable shipment keeps the reminder policy: no reminder, Ops review ([ASSUMPTION] 8).
+  const evaluate = sh.evidence.kind === "unavailable" ? evaluateEligibility : evaluateTurnEligibility;
+  return evaluate({
     awb: row.awb,
     ndr: {
       awb: look.kind === "ok" && look.value ? look.value.ndr.awb : row.awb,

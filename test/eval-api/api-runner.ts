@@ -246,12 +246,22 @@ export async function runApiConversation(g: GoldConversation, startMs: number, l
   const opened = await startAgain(awbO);
   if (!opened || opened.messages.length !== 1) closedSuppressionOk = false;
   else {
+    // Closed on the TMS by an RTO (the shipment agrees with the closed NDR).
     api.ndrs.get(awbO)!.status = "closed";
+    api.tms.shipments.get(awbO)!.status = "RTO_CONFIRMED";
     for (let i = 0; i < 2; i++) {
       const r = await startAgain(awbO);
       if (!r || r.conversation_id !== opened.conversation_id || r.messages.length !== 0) closedSuppressionOk = false;
     }
     if ((await rowCount(opened.conversation_id)) !== 1) closedSuppressionOk = false;
+    // The customer then writes (this gold conversation's first turn): recorded, silent, no AI call.
+    const callsBefore = spy.requests.length;
+    const m = await app.request(`/api/eval/conversations/${opened.conversation_id}/messages`, post({ text: g.customer_turns[0] ?? "hello" }), e);
+    const mb = PostMessageResponseSchema.safeParse(await m.json());
+    if (m.status !== 200 || !mb.success || mb.data.messages.length !== 0 || spy.requests.length !== callsBefore) closedSuppressionOk = false;
+    if ((await rowCount(opened.conversation_id)) !== 2) closedSuppressionOk = false;
+    const st = await env.DB.prepare("SELECT state, eligibility_code FROM conversations WHERE tenant_id = ? AND id = ?").bind(tenant, opened.conversation_id).first<{ state: string; eligibility_code: string }>();
+    if (st?.state !== "ineligible" || st.eligibility_code !== "NDR_CLOSED") closedSuppressionOk = false;
   }
   // (c) A case already closed at first contact: a valid id, no messages, ineligible / NDR_CLOSED.
   const awbC = `${awb}C`;

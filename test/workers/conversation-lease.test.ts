@@ -165,10 +165,12 @@ describe("fenced D1 turn lease", () => {
 
     const resend = await r.say(id, "Yes, correct");
     expect(resend.status).toBe(200);
-    expect(r.api.writes()).toHaveLength(1); // ledger / write guards: no duplicate booking
-    // Fail-safe outcome (documented limitation): the existing booking routes to Ops; never a second
-    // write and never an unverified "Done" from the stale turn.
-    expect(resend.body.messages.map((m) => m.text)).toEqual(["Our support team will take this forward and contact you shortly."]);
+    expect(r.api.writes()).toHaveLength(1); // no duplicate booking
+    // Fail-safe outcome (documented limitation): the booking closed the NDR on the TMS, so the
+    // pre-turn eligibility gate confirms closure and the conversation goes silent; never a
+    // second write and never an unverified "Done" from the stale turn.
+    expect(resend.body.messages).toEqual([]);
+    expect(await row(r.tenant, id)).toMatchObject({ state: "ineligible" });
     await expectConsistent(r.tenant, id, 2);
     expect(r.logs.join("\n")).toContain("turn_not_committed");
   });

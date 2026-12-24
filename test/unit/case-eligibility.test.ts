@@ -3,7 +3,7 @@
  * outreach or reminder. Pure function; the order of checks is part of the contract.
  */
 import { describe, expect, it } from "vitest";
-import { evaluateEligibility, type EligibilityInput } from "../../src/domain/cases/eligibility";
+import { evaluateEligibility, evaluateTurnEligibility, type EligibilityInput } from "../../src/domain/cases/eligibility";
 import { normalizeReasonCode } from "../../src/domain/cases/reason";
 import { DEFAULT_BRAND_CONFIG } from "../../src/shared/contracts/brand";
 
@@ -120,5 +120,43 @@ describe("case eligibility (R1)", () => {
     for (const shipment of [{ kind: "unavailable" } as const, { kind: "ok", status: "NDR", optedOut: false, nextAttempt: null } as const]) {
       expect(evaluateEligibility(input({ shipment, ndr: { ...input().ndr, status: "closed" } }))).toMatchObject({ eligible: false, code: "NDR_CLOSED" });
     }
+  });
+});
+
+describe("turn eligibility: before every customer message of an in-progress conversation", () => {
+  const ship = (status: string, o: { optedOut?: boolean; nextAttempt?: { date: string; slot: string } | null } = {}) =>
+    ({ kind: "ok", status, optedOut: o.optedOut ?? false, nextAttempt: o.nextAttempt ?? null }) as const;
+  const ndr = (status: "open" | "closed" | null, localStatus: "open" | "closed" | null = "open") => ({ ...input().ndr, status, localStatus });
+  const booked = { date: "2026-12-24", slot: "evening" };
+
+  it("open NDR + actionable shipment: eligible (unchanged)", () => {
+    expect(evaluateTurnEligibility(input({ ndr: ndr("open") }))).toEqual({ eligible: true });
+  });
+
+  it("confirmed closed: the NDR is closed AND the shipment agrees (booked elsewhere, or RTO)", () => {
+    for (const s of [ship("REATTEMPT_SCHEDULED", { nextAttempt: booked }), ship("RTO_CONFIRMED")]) {
+      expect(evaluateTurnEligibility(input({ ndr: ndr("closed"), shipment: s }))).toEqual({ eligible: false, disposition: "ineligible", code: "NDR_CLOSED" });
+    }
+  });
+
+  it("NDR and shipment disagree: escalate to Ops, never guess", () => {
+    // Closed NDR, but the shipment is still an unbooked, non-RTO NDR (an opt-out keeps NDRs open, so it does not explain it).
+    expect(evaluateTurnEligibility(input({ ndr: ndr("closed"), shipment: ship("NDR") }))).toEqual({ eligible: false, disposition: "needs_ops_review", code: "NDR_SHIPMENT_CONFLICT" });
+    expect(evaluateTurnEligibility(input({ ndr: ndr("closed"), shipment: ship("NDR", { optedOut: true }) }))).toMatchObject({ code: "NDR_SHIPMENT_CONFLICT" });
+    // Open NDR, but the shipment is already RTO (RTO closes the NDR on the TMS).
+    expect(evaluateTurnEligibility(input({ ndr: ndr("open"), shipment: ship("RTO_CONFIRMED") }))).toEqual({ eligible: false, disposition: "needs_ops_review", code: "NDR_SHIPMENT_CONFLICT" });
+    // Closed NDR, but no shipment at all.
+    expect(evaluateTurnEligibility(input({ ndr: ndr("closed"), shipment: { kind: "not_found" } }))).toEqual({ eligible: false, disposition: "needs_ops_review", code: "SHIPMENT_NOT_FOUND" });
+    // Open NDR, but the shipment shows a booking we did not make.
+    expect(evaluateTurnEligibility(input({ ndr: ndr("open"), shipment: ship("REATTEMPT_SCHEDULED", { nextAttempt: booked }) }))).toMatchObject({ disposition: "needs_ops_review", code: "SHIPMENT_STATUS_CONFLICT" });
+  });
+
+  it("an unreadable shipment is UNKNOWN, never confirmed closed: the caller must handle it as transient", () => {
+    expect(() => evaluateTurnEligibility(input({ ndr: ndr("closed"), shipment: { kind: "unavailable" } }))).toThrow(/unavailable/);
+  });
+
+  it("rules shared with the start gate still apply (R2, opted out on the TMS)", () => {
+    expect(evaluateTurnEligibility(input({ ndr: { ...ndr("open"), reason: normalizeReasonCode("NEW_CODE") } }))).toMatchObject({ code: "UNKNOWN_REASON_CODE" });
+    expect(evaluateTurnEligibility(input({ ndr: ndr("open"), shipment: ship("NDR", { optedOut: true }) }))).toMatchObject({ disposition: "ineligible", code: "SHIPMENT_OPTED_OUT" });
   });
 });

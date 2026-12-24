@@ -137,11 +137,24 @@ describe("reminder lifecycle (fake clock)", () => {
   it("R1 at fire time: an NDR closed in the TMS meanwhile gets no reminder", async () => {
     const r = rig();
     const { n, id } = await opened(r);
+    // Closed on the TMS by an RTO (the shipment agrees with the closed NDR).
     r.api.ndrs.get(n.awb)!.status = "closed";
+    r.api.tms.shipments.get(n.awb)!.status = "RTO_CONFIRMED";
     r.clock.set(WED_10_IST + 120 * MIN);
     expect(await fireTimer(r.e, r.deps, r.tenant, id)).toEqual({ kind: "done", result: "INELIGIBLE:NDR_CLOSED" });
     expect(await outbound(r.tenant, id)).toBe(0 + 1);
     expect(await conv(r.tenant, id)).toMatchObject({ state: "ineligible", reminder_status: "suppressed", reminder_count: 0 });
+  });
+
+  it("R1 at fire time: NDR closed but the shipment still a plain NDR (disagreement) -> Ops, no reminder", async () => {
+    const r = rig();
+    const { n, id } = await opened(r);
+    r.api.ndrs.get(n.awb)!.status = "closed";
+    r.clock.set(WED_10_IST + 120 * MIN);
+    expect(await fireTimer(r.e, r.deps, r.tenant, id)).toEqual({ kind: "done", result: "INELIGIBLE:NDR_SHIPMENT_CONFLICT" });
+    expect(await outbound(r.tenant, id)).toBe(1);
+    expect(await conv(r.tenant, id)).toMatchObject({ state: "needs_ops_review", reminder_status: "suppressed", reminder_count: 0 });
+    expect(await events(r.tenant, id)).toContain("escalated_to_ops");
   });
 
   it("R1 at fire time: an unreadable TMS means no reminder and Ops review (fail closed)", async () => {

@@ -8,7 +8,7 @@ Stage 3 is **not** the real AI agent. Every conversation in this stage uses the 
 
 | # | Requirement | Stage 3 implementation | Evidence |
 |---|---|---|---|
-| R1 | Closed NDRs never receive automated outreach. | `evaluateEligibility` runs **before the first message**: fresh NDR lookup (status) + fresh shipment read. It runs again **at reminder fire time**. Closed, RTO, opted-out, booked or unreadable cases get a **non-outbound** conversation: no message, no LLM call, no write, plus a timeline reason. | `test/unit/case-eligibility.test.ts`, `test/workers/eval-api.test.ts` (eligibility block), `test/workers/reminders.test.ts` (R1 at fire time), live: closed-case suppression |
+| R1 | Closed NDRs never receive automated outreach. | `evaluateEligibility` runs **before the first message**: fresh NDR lookup (status) + fresh shipment read. It runs again **at reminder fire time** and, as `evaluateTurnEligibility`, **before every customer message** (D3-10). Closed, RTO, opted-out, booked or unreadable cases get a **non-outbound** conversation: no message, no LLM call, no write, plus a timeline reason. | `test/unit/case-eligibility.test.ts`, `test/workers/eval-api.test.ts` (eligibility block), `test/workers/reminders.test.ts` (R1 at fire time), live: closed-case suppression |
 | R2 | Unknown reason codes are quarantined for Ops. | Unknown, empty and malformed codes are **stored**: `reason_code = 'UNKNOWN'`, original code kept (scrubbed, ≤ 64 chars) in `reason_code_raw`, case `needs_ops_review`, timeline `escalated_to_ops`. No LLM call, contact or action. A schema CHECK forces `UNKNOWN ⇒ eligibility = needs_ops_review`. | `test/unit/case-eligibility.test.ts`, `test/workers/ndr-poller.test.ts`, `test/workers/eval-api.test.ts`, `test/workers/d1-schema.test.ts` |
 | R3 | NDRs without a contact identity go to Ops. | The phone is validated **locally** (`normalizePhone`, never the LLM). Unusable phones: the case is persisted as `needs_ops_review` / `NO_CONTACT`, with no customer identity and no outbound message. Never discarded. | same files |
 | R4 | Tenant identity is explicit. | `TMS_TENANT_ID` (production) and `EVAL_TENANT_ID` (evaluator) are validated **configuration**. The `tnt_<fingerprint>` derivation is removed. Readiness reports a missing or invalid id by name, and cron/evaluator traffic stops (no fallback tenant). A key already registered to another tenant is refused (409 / `TENANT_CONFIG:TMS_API_KEY`). The fingerprint is used only for credential lookup and the rate gate, and never appears in a response. | `test/unit/tenant-config.test.ts`, `test/workers/webhooks-and-cron.test.ts` (rotation keeps the tenant, no orphaned cases), `test/workers/eval-api.test.ts` (409, rotation), `test/workers/api.test.ts` |
@@ -81,6 +81,25 @@ Stage 3 is **not** the real AI agent. Every conversation in this stage uses the 
 
   There is never a `202` and never a success status for unverified work. Success bodies are parsed through the strict response schemas before they are sent.
 - **D3-8 Model reference.** The model sees `ref_<16 letters>`, a hash of the conversation id. Letters only, because the fail-closed `llm-guard` correctly blocks any 5+ digit run; a first hex version randomly blocked turns during development (found by the API tests). The conversation id itself is a capability and never reaches the model.
+- **D3-10 Eligibility before every customer message (hardening after the Stage 3 review).**
+  - **Where:** inside the fenced turn (D3-5), after the conversation's own credential is loaded and **before** the engine, so before any AI-provider call, agent reply or ActionExecutor action.
+  - **What:** a fresh NDR lookup and a fresh shipment read through the existing TMS adapter (interactive priority), then `evaluateTurnEligibility` (`src/domain/cases/eligibility.ts`): the existing deterministic rules plus the NDR ↔ shipment consistency check ([ASSUMPTION] 12).
+  - **Which conversations:** in-progress states (`opened`, `awaiting_reply`, `collecting_fields`, `awaiting_confirmation`, `executing`) and finished states that still answer (`verified_closed`, `escalated`, `closed_polite`; [ASSUMPTION] 14).
+  - **Eligible:** the turn continues exactly as before (gold unchanged; the aggregate reports are byte-identical to the accepted baseline).
+  - **Confirmed closed (`NDR_CLOSED`) during an in-progress conversation:** one fenced D1 transaction:
+    - the customer's message, encrypted as every message (`v1.` AES-GCM, AAD-bound), plus `message_inbound`;
+    - conversation → `ineligible` / `NDR_CLOSED`, `reminder_status` cancelled;
+    - case → `eligibility = ineligible`, `status = closed`, `tms_status = closed`;
+    - every scheduled `reminder_jobs` row cancelled (and the actor timer);
+    - the shipment mirror updated from the fresh read;
+    - one timeline event `conversation_closed` `{state: ineligible, stage: turn, code: NDR_CLOSED, reason: ndr_closed_during_conversation}`;
+    - response `200 {"messages":[]}` (the existing success contract).
+
+    Later messages: recorded, silent, no TMS read, no duplicate event.
+  - **Disagreement / other ineligibility:** the same transaction with `needs_ops_review` (or `ineligible` for e.g. `SHIPMENT_OPTED_OUT`) and one `escalated_to_ops` (or `conversation_closed`) event.
+  - **Unknown (TMS unavailable):** no AI call, no reply, no action, nothing persisted, no state change; the existing retryable error ([ASSUMPTION] 13).
+  - **Race inside one turn:** see §4.
+  - Tests: `test/workers/closed-during-conversation.test.ts` (12), `test/unit/case-eligibility.test.ts` (turn block), `test/workers/reminders.test.ts` (disagreement at fire time), the API gold closed-case gate (now also sends the customer's first turn to an opened-then-closed twin case), `test/live/stage3-readonly.live.test.ts` (live, GET only).
 - **D3-9 Shipment mirror.** After a **verified** action, the local `shipments` row mirrors the confirmed result: booking date/slot, RTO, opt-out, payment mode. The TMS stays the source of truth, and every start and reminder re-reads it.
 
 ## 3. [ASSUMPTION]s added in Stage 3, reviewed
@@ -171,18 +190,26 @@ No assumption blocks Stage 4.
     - A takeover therefore makes the in-flight message be resent. The resend is recorded under the takeover, with no agent reply (tested).
 11. **[ASSUMPTION]** The TMS write of a refused turn is not undone: TMS writes are not transactional with D1. The ActionExecutor's ledger row and the TMS booking stand. The conversation and the local shipment mirror stay at their prior state until a later turn or Ops reconciles them.
 
+### Assumptions added by the closed-during-conversation hardening (D3-10)
+
+12. **[ASSUMPTION]** "Confirmed closed" needs both reads to agree: the NDR lookup says `closed` **and** the shipment shows a closure the live TMS produces (booked / `REATTEMPT_SCHEDULED`, or `RTO_CONFIRMED`; `docs/tms-sandbox-verification.md` §3.5). A closed NDR whose shipment is still a plain unbooked `NDR`, a closed NDR with no shipment, and an open NDR with an RTO shipment are **disagreements** → `needs_ops_review` (`NDR_SHIPMENT_CONFLICT` / `SHIPMENT_NOT_FOUND`). An NDR the lookup no longer returns is `NDR_STATUS_UNKNOWN` → Ops, not closed.
+    - **Consequence:** the start gate is unchanged (a closed NDR at first contact is still simply `NDR_CLOSED`; no outreach either way). The reminder fire-time re-check uses the same disagreement rule when the shipment is readable.
+13. **[ASSUMPTION]** TMS unavailability during the gate (5xx, timeout or network after the transport's bounded retries, rate limit, or a rejected key) is **unknown eligibility**, not a decision: the turn answers the existing retryable errors (`503 TMS_UNAVAILABLE` + `Retry-After`, `503 TMS_RATE_LIMITED` + `Retry-After`, `503 CREDENTIAL_UNAVAILABLE`, `502 TMS_REJECTED`), persists **nothing** (the client resends, as with `TURN_SUPERSEDED`), and changes no state, case or reminder.
+    - **Consequence:** a temporary outage never closes or escalates a valid case. Human review still follows the existing policy: if the outage persists until the reminder is due, the reminder re-check sends the case to Ops ([ASSUMPTION] 8). The customer's message is not stored while the TMS is unreachable.
+14. **[ASSUMPTION]** Finished conversations that the engine still answers with a fixed handoff text (`verified_closed`, `escalated`, `closed_polite`) are gated too, but keep their final state and the case keeps its outcome (`resolved` is never rewritten as `ineligible`). Only `eligibility_code` is recorded on the conversation; later messages are then silent without further TMS reads. `opted_out`, `ineligible`, `needs_ops_review` and `human_takeover` are already silent and are not gated.
+    - **Consequence:** after a verified reattempt (which closes the NDR on the TMS), a later "thank you" gets no automated reply; the "Done" message was already sent.
+15. **[ASSUMPTION]** Opt-out handling stays with the engine: the gate passes `suppressed: false`, so a suppressed contact still produces the existing `opted_out` state rather than `ineligible` / `OPTED_OUT`. A STOP sent on a conversation whose NDR is already confirmed closed is recorded as a message but triggers no opt-out write (the case is closed; no further outreach can happen on it).
+
 ## 4. Known limitations (honest list)
 
 - **Mock understanding only.** The held-out paraphrase set scores 3/8 for the mock, both engine-level and through the API (failures HLD001, HLD002, HLD003, HLD007, HLD008). The Stage 3 brief mentions "8 paraphrase failures", but the measured result is **5 failures out of 8** held-out paraphrases; it is reported as measured. Nothing was tuned against these cases. Stage 4 (real model) owns the improvement.
 - **Lease overrun (fixed by review fix B).** A stale turn can no longer write message rows; see D3-5.
   - **Remaining edge case:** if a confirmation's verified TMS write lands and its commit is then refused (the lease overran 180 s, or a takeover hit that exact window), the customer gets `409`.
-  - On resend, the existing booking is routed to Ops ("Our support team will take this forward…"), not "Done". This is safe (one write, no unverified claim) but conservative.
+  - On resend, the pre-turn gate (D3-10) sees the booking-closed NDR and the turn is silent; the conversation becomes `ineligible` / `NDR_CLOSED`. (Before D3-10 the existing booking was routed to Ops.) Either way there is one write and no unverified "Done", but the customer never hears "Done" for that booking.
   - Turns are bounded far below 180 s: each interactive TMS wait is ≤ 15 s.
-- **Closed after start: the restart is suppressed, the conversation is not closed (open finding, not changed without owner approval).**
-  - When a restart's live lookup reports the NDR closed, the response carries no messages (tested locally and live, read-only), and the case records `tms_status = closed`.
-  - The conversation row keeps its active state, though. A later customer message on that conversation would still get an agent reply. Any write would still go through the ActionExecutor's fresh-read guards.
-  - The reminder is safe: it re-checks R1 at fire time.
-  - Proposed fix, for review: a resume that sees `closed` moves an active conversation to `ineligible` / `NDR_CLOSED` (fenced, version-conditional) and cancels its reminder; later turns are then silent.
+- **Closed after start (resolved by D3-10).** The restart is still answered with no messages. The conversation row itself is not changed at restart: the next customer message runs the pre-turn gate, which closes it (or escalates it) before any AI call, reply or action. The reminder re-checks R1 at fire time.
+- **Race window inside one turn (D3-10).** The gate reads the TMS at the start of a turn. If the NDR closes *after* the gate passed, the in-flight turn completes as decided (for a data turn, its readback is sent). The next message is gated. A write in that window still passes the ActionExecutor's fresh-read guards, which block it when the closure shows on the shipment (booking or RTO; tested). A closure that leaves the shipment a plain `NDR` (a disagreement never observed live) would not block such a write.
+- **TMS cost of the gate.** Each customer message of an in-progress (or finished, still-answering) conversation now costs two interactive reads (NDR lookup + shipment) before the engine runs, on top of the executor's own reads. Gold through the API stays within the 20/min/key budget; a long, fast-typing live conversation uses more of it.
 - **No production chat endpoint yet.** `takeoverConversation` / `releaseConversation` exist as services (tested) with no HTTP route; the Ops console is Stage 6. Production (`channel: chat`) conversations use the same service once Stage 5 adds signed links.
 - **Remote behaviour untested.** No deploy in Stage 3: DO alarms, the cron sweep and D1 latency have only run locally (workerd/miniflare).
 - **Live sandbox observation:** one transient `500` on a shipment read during the live run was retried by the GET transport (D2-4) and succeeded.

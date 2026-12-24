@@ -10,6 +10,9 @@
  *     stored) while the case was observed open. That earlier state is SEEDED in local D1,
  *     because closing a sandbox NDR would be a write. Starting again with the live lookup
  *     (closed) returns NO messages, not even the stored opener, twice.
+ *  3. A customer message on that conversation: the pre-turn eligibility gate reads the live
+ *     NDR and shipment (GET only); the turn is silent and recorded (confirmed closed, or Ops
+ *     on an NDR/shipment disagreement). No AI call, no write.
  *
  * The key is never printed; evidence is counts, codes and shapes only.
  */
@@ -69,6 +72,7 @@ async function closedNdrs(n: number): Promise<TmsNdrEvent[]> {
 
 describe.sequential("Stage 3 live, read-only: closed-case suppression", () => {
   let ndrs: TmsNdrEvent[] = [];
+  let convB = "";
 
   it("fresh start on a closed NDR: valid id, no messages, ineligible / NDR_CLOSED, no write", async () => {
     ndrs = await closedNdrs(2);
@@ -93,11 +97,15 @@ describe.sequential("Stage 3 live, read-only: closed-case suppression", () => {
     expect((await env.DB.prepare("SELECT tms_status FROM ndr_cases WHERE tenant_id = ? AND id = ?").bind(tenant, caseId).first<{ tms_status: string }>())!.tms_status).toBe("open");
     const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
     const id = newConversationId();
+    convB = id;
+    // The evaluator credential stored (encrypted) by the first start: the conversation's own key.
+    const cred = await env.DB.prepare("SELECT id FROM tms_credentials WHERE tenant_id = ? ORDER BY created_at LIMIT 1").bind(tenant).first<{ id: string }>();
+    expect(cred).not.toBeNull();
     const opener = await repo.messageStmt(tenant, id, { direction: "outbound", sender: "agent", text: "Seeded opener (synthetic, local only)", masked: null, language: "en", at: now - 60_000 });
     await env.DB.batch([
       repo.insertStmt({
         id, tenant_id: tenant, case_id: caseId, shipment_id: await shipmentIdFor(tenant, ndr.awb), channel: "eval", state: "awaiting_reply", language: "en", script: "latin",
-        state_ct: null, customer_ct: null, brand_id: await brandIdFor(tenant, ndr.brand), credential_id: null, contact_hmac: null, reason_code: "CUSTOMER_NOT_REACHABLE",
+        state_ct: null, customer_ct: null, brand_id: await brandIdFor(tenant, ndr.brand), credential_id: cred!.id, contact_hmac: null, reason_code: "CUSTOMER_NOT_REACHABLE",
         eligibility_code: null, workflow_stage: "none", awaiting_field: null, collected_fields_json: "{}", confirmation_status: "none",
         last_inbound_at: null, last_outbound_at: now - 60_000, created_at: now - 60_000, updated_at: now - 60_000,
       }),
@@ -115,6 +123,23 @@ describe.sequential("Stage 3 live, read-only: closed-case suppression", () => {
     expect(blocked).toEqual([]);
     expect(requests.slice(getsBefore).every((q) => q.method === "GET")).toBe(true);
     evidence.restartClosed = { starts: 2, sameConversation: true, messages: [0, 0], caseObserved: "closed", tmsRequests: requests.length - getsBefore };
+  });
+
+  it("a customer message on that conversation: fresh live eligibility -> silent, recorded, no AI call, no write", async () => {
+    const getsBefore = requests.length;
+    const r = await app.request(`/api/eval/conversations/${convB}/messages`, post({ text: "Please deliver tomorrow evening" }), e());
+    const body = (await r.json()) as { messages?: unknown[]; error?: { code?: string } };
+    expect(r.status).toBe(200);
+    expect(body).toEqual({ messages: [] });
+    const row = await env.DB.prepare("SELECT state, eligibility_code FROM conversations WHERE tenant_id = ? AND id = ?").bind(EVAL_TENANT, convB).first<{ state: string; eligibility_code: string }>();
+    // Confirmed closed (the shipment agrees) or a disagreement escalated to Ops: never a reply, never a guess.
+    expect(["ineligible:NDR_CLOSED", "needs_ops_review:NDR_SHIPMENT_CONFLICT", "needs_ops_review:SHIPMENT_NOT_FOUND"]).toContain(`${row!.state}:${row!.eligibility_code}`);
+    const inbound = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE tenant_id = ? AND conversation_id = ? AND direction = 'inbound' AND body_ct LIKE 'v1.%'").bind(EVAL_TENANT, convB).first<{ n: number }>();
+    expect(inbound!.n).toBe(1);
+    const outbound = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE tenant_id = ? AND conversation_id = ? AND direction = 'outbound'").bind(EVAL_TENANT, convB).first<{ n: number }>();
+    expect(outbound!.n).toBe(1); // the seeded opener only
+    expect(blocked).toEqual([]);
+    evidence.messageAfterClosed = { status: 200, messages: 0, outcome: `${row!.state}:${row!.eligibility_code}`, tmsRequests: requests.length - getsBefore, allGet: requests.slice(getsBefore).every((q) => q.method === "GET") };
   });
 
   it("no request other than GET was attempted; evidence carries no key", () => {

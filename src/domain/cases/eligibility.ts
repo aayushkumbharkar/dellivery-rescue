@@ -32,6 +32,7 @@ export type EligibilityCode =
   | "SHIPMENT_RTO"
   | "SHIPMENT_OPTED_OUT"
   | "SHIPMENT_STATUS_CONFLICT"
+  | "NDR_SHIPMENT_CONFLICT"
   | "BOOKING_EXISTS"
   | "NO_CONTACT"
   | "OPTED_OUT"
@@ -90,4 +91,30 @@ export function evaluateEligibility(i: EligibilityInput): EligibilityResult {
   const a = i.brand.enabledActions;
   if (!a.reattempt && !a.address_update && !a.payment_mode && !a.rto) return no("needs_ops_review", "NO_ENABLED_ACTIONS");
   return { eligible: true };
+}
+
+/**
+ * Eligibility before EVERY customer message of an in-progress conversation (Stage 3
+ * hardening): the same rules as evaluateEligibility, plus an NDR <-> shipment consistency
+ * check based on live sandbox behaviour (docs/tms-sandbox-verification.md §3.5):
+ *  - a reattempt or RTO CLOSES the NDR (shipment REATTEMPT_SCHEDULED / RTO_CONFIRMED);
+ *  - address, payment-mode and opt-out writes leave the NDR OPEN with the shipment at NDR.
+ * So "closed NDR + shipment still a plain NDR", "closed NDR + no shipment" and "open NDR +
+ * RTO shipment" are disagreements: Ops review, never a guess. Only a closed NDR whose
+ * shipment agrees is CONFIRMED closed (NDR_CLOSED).
+ *
+ * An unreadable shipment is not evidence of anything: the caller must handle it as
+ * transient (unknown eligibility) before calling; passing it here is a programming error.
+ */
+export function evaluateTurnEligibility(i: EligibilityInput): EligibilityResult {
+  const s = i.shipment;
+  if (s.kind === "unavailable") throw new Error("evaluateTurnEligibility: shipment unavailable is transient; handle it before evaluating");
+  if (i.ndr.awb === i.awb && i.ndr.reason.known) {
+    if (i.ndr.status === "closed") {
+      if (s.kind === "not_found") return no("needs_ops_review", "SHIPMENT_NOT_FOUND");
+      if (s.status === "NDR" && s.nextAttempt === null) return no("needs_ops_review", "NDR_SHIPMENT_CONFLICT");
+    }
+    if (i.ndr.status === "open" && s.kind === "ok" && s.status === "RTO_CONFIRMED") return no("needs_ops_review", "NDR_SHIPMENT_CONFLICT");
+  }
+  return evaluateEligibility(i);
 }
