@@ -6,7 +6,13 @@
 - Session: claims signed with `OPERATOR_SESSION_SECRET` (base64, 32 bytes), 8 h, cookie `dr_ops` (HttpOnly, Secure, SameSite=Strict, path `/api/console`). Each request reloads the user: tenant and role come from D1; disabled users and logged-out sessions (`session_epoch`) get 401. **[ASSUMPTION]** Logout ends all of that operator's sessions.
 - State-changing requests need `Content-Type: application/json`, and `Sec-Fetch-Site`, when sent, must be `same-origin`/`none`.
 - A missing or malformed session secret makes the console answer 503. **[ASSUMPTION]** `/api/ready` reports it only when set but malformed, so an unconfigured console cannot take the evaluator API down.
-- There is no provisioning endpoint. `provisionOperator` (`src/worker/console/auth.ts`) creates a user and returns the key.
+- There is no provisioning endpoint. `scripts/provision-operator.mjs` (`npm run operator:provision -- --tenant … --email … --name … --role …`) creates the user and credential in an existing tenant with `wrangler d1 execute` (local unless `--remote`) and prints the key once. It needs `IDENTITY_HMAC_KEY` in the environment (the Worker's value) and opens no env file. Script and Worker build the rows with the same `src/worker/console/provisioning.ts`.
+
+## Customer chat links
+
+- `POST /api/console/conversations/:id/link` returns `{path: "/c#<token>", expiresAt}` (72 h) for a conversation of the operator's tenant, after writing the audit row. The token is not stored or logged.
+- **[ASSUMPTION]** Only `ops_lead` and `admin` may issue one: whoever holds the link sees the chat unmasked and can answer as the customer.
+- The console UI has no button for it yet.
 
 ## Masking and reveal (M5.2, M6.8)
 
@@ -21,6 +27,8 @@
 - Takeover is allowed from live states, `escalated` and `needs_ops_review`; never when opted out, RTO-verified, closed, or superseded by a newer conversation. It is one conditional D1 batch, so two operators cannot both win.
 - **[ASSUMPTION]** Release restores what was interrupted: the agent resumes (`awaiting_reply`) only if the conversation was live; `escalated` / `needs_ops_review` stay so; opted out → `opted_out`; a verified RTO, standing booking or operator write → `verified_closed`; closed NDR → `ineligible`.
 - **[ASSUMPTION]** Only the holder releases; there is no lead override.
+- Suppression, verified writes and RTO are decided inside the release UPDATE.
+- D1 is authoritative: if releasing the actor fails twice, the release still succeeds and the next customer turn frees the actor.
 - Reminders are not re-armed. Operator messages are stored in the conversation; no channel delivery is made or claimed.
 - **[ASSUMPTION]** Operator text containing refund, discount, free-delivery or cashback wording (4 languages) is refused (M6.3), negations included.
 
@@ -30,7 +38,9 @@
 - A live agent conversation must be taken over first (opt-out excepted).
 - **[ASSUMPTION], conflicts with Stage 2 P1:** the console refuses recovery writes after an opt-out (CLAUDE.md invariant 3), although the ledger and guards still permit operator writes. Needs an owner decision.
 - RTO needs `confirm: true`. TMS `note` / `reason` are fixed strings, never operator free text.
-- Each request id executes once. A request that fails after being claimed must be re-sent with a new id.
+- Each request id executes once. A repeat by the same operator with the same content returns the stored outcome (actions: from a `console.action_completed` audit row, without the payment link; messages: the stored message id). Different content, another operator, or a request with no recorded completion (still running, or failed part-way) gets `409 DUPLICATE_REQUEST`; check the case before sending it again with a new id. The UI keeps one id per submission until it gets an answer below 500.
+- An opt-out that would be contact-scoped but has no phone identity is refused with `422 NO_CONTACT_IDENTITY` before any write.
+- A verified operator address update also rewrites the local encrypted address. **Limitation:** an agent-verified address update does not yet.
 
 ## Metrics (M5.5)
 

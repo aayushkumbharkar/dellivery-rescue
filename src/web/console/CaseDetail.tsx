@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { api, type CaseView, type Conversation, type Operator } from "./api";
+import { createRequestIds } from "./request-id";
 import { box, cell, errorText, Problem, row, when } from "./ui";
 
 const field = (f: FormData, name: string) => String(f.get(name) ?? "").trim();
@@ -9,6 +10,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [once] = useState(createRequestIds);
 
   const load = useCallback(async () => {
     setView(await api<CaseView>(`/cases/${caseId}`));
@@ -42,7 +44,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
 
   const act = (action: Record<string, unknown>) =>
     run(async () => {
-      const r = await api<{ outcome: string; code: string | null }>(`/cases/${caseId}/actions`, { requestId: crypto.randomUUID(), action });
+      const r = await once(JSON.stringify(action), (requestId) => api<{ outcome: string; code: string | null }>(`/cases/${caseId}/actions`, { requestId, action }));
       return r.outcome === "verified" ? "Verified on the TMS." : `Not done: ${r.outcome}${r.code ? ` (${r.code})` : ""}. Do not tell the customer it is done.`;
     });
 
@@ -141,7 +143,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
                 const form = ev.currentTarget;
                 const text = field(new FormData(form), "text");
                 void run(async () => {
-                  await api(`/conversations/${latest.id}/messages`, { requestId: crypto.randomUUID(), text });
+                  await once(`${latest.id}|${text}`, (requestId) => api(`/conversations/${latest.id}/messages`, { requestId, text }));
                   form.reset();
                   return "Saved to the conversation. No SMS or WhatsApp is sent.";
                 });

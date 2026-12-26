@@ -10,10 +10,9 @@
 import { Hono, type Context } from "hono";
 import { systemClock } from "../../domain/time/ist";
 import { ChatAddressRequestSchema, ChatMessageRequestSchema, ChatViewSchema } from "../../shared/contracts/chat";
-import { addressFieldsFor, chatView } from "../chat/view";
-import { submitAddress } from "../chat/address";
+import { chatView } from "../chat/view";
 import { verifyChatLink, type ChatLinkRef } from "../chat/link";
-import { handleMessage, MAX_MESSAGE_CHARS, type ServiceDeps, type ServiceError } from "../conversations/service";
+import { handleMessage, MAX_MESSAGE_CHARS, submitStructuredAddress, type ServiceDeps, type ServiceError } from "../conversations/service";
 import { ConversationRepository, CONVERSATION_ID_RE, type ConversationRow } from "../db/conversation-repo";
 import { configProblems, type AppEnv } from "../env";
 
@@ -52,7 +51,8 @@ function serviceError(c: Context<Vars>, e: ServiceError) {
 export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
   const r = new Hono<Vars>();
   const deps: ServiceDeps = { clock: systemClock, ...overrides };
-  const repoFor = (env: AppEnv) => new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY ?? "");
+  // The middleware below refuses a missing or malformed key before any route runs.
+  const repoFor = (env: AppEnv) => new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
 
   r.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -104,8 +104,8 @@ export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (addressFields.length === 0) return c.json(errorBody("ADDRESS_NOT_EXPECTED"), 409);
     const missing = addressFields.filter((f) => !parsed.data[f]);
     if (missing.length > 0) return badRequest(c, missing);
-    const failed = await submitAddress(c.env, deps, repoFor(c.env), row, addressFieldsFor(row), parsed.data);
-    return failed ? serviceError(c, failed) : respond(c);
+    const res = await submitStructuredAddress(c.env, deps, row.tenant_id, row.id, parsed.data);
+    return res.kind === "error" ? serviceError(c, res) : respond(c);
   });
 
   return r;

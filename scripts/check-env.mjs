@@ -50,6 +50,7 @@ const SPEC = {
   IDENTITY_HMAC_KEY: { required: () => true, check: isB64Key32, generate: true },
   CHAT_LINK_SECRET: { required: () => true, check: isB64Key32, generate: true },
   WEBHOOK_SECRET: { required: () => false, check: isB64Key32, generate: true },
+  OPERATOR_SESSION_SECRET: { required: () => false, check: isB64Key32, generate: true },
   TMS_API_KEY: { required: (p) => p === "live", check: (v) => v.length >= 16 && !isPlaceholder(v) },
   TMS_BASE_URL: { required: (p) => p === "live", check: isHttpsUrl },
   // R4 (Stage 3): explicit tenant ids, never derived from a key. Same rule as src/worker/config/tenants.ts.

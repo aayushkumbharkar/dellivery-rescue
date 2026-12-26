@@ -9,7 +9,7 @@ import { SlotLimiter } from "../../src/domain/ratelimit/slot-limiter";
 import { stage2LimiterConfig } from "../../src/tms/rate-gate";
 import { keyGateStub } from "../../src/worker/tms/durable-rate-gate";
 import { createChatLink } from "../../src/worker/chat/link";
-import { startConversation } from "../../src/worker/conversations/service";
+import { handleMessage, startConversation, submitStructuredAddress } from "../../src/worker/conversations/service";
 import { ensureTenant } from "../../src/worker/tms/client-factory";
 import type { ChatView } from "../../src/shared/contracts/chat";
 import { SENTINEL } from "../support/sentinels";
@@ -191,24 +191,36 @@ describe("chat API: structured address form", () => {
     }
   });
 
-  it("an address the one-message parser cannot read is captured field by field, resuming after the TMS budget is used up", async () => {
+  it("any address is one turn: one readback, within the interactive TMS budget, no model call", async () => {
     const c = await chat("ADDRESS_ISSUE");
     const calls = c.spy.requests.length;
+    const before = c.api.requests.length;
     const values = { line1: "Rose Villa", landmark: SENTINEL.landmark, pincode: "560037" };
-    const first = await c.address(values);
-    expect(first.status).toBe(503);
-    expect(first.body.error!.code).toBe("TMS_RATE_LIMITED");
-    expect(first.headers.get("retry-after")).not.toBeNull();
-    const partial = (await c.view()).body;
-    expect(partial.phase).toBe("collecting");
-    expect(partial.addressFields.at(-1)).toBe("pincode");
-
-    await c.minutePasses();
     const t = await c.address(values);
+    expect(t.status).toBe(200);
     expect(t.body.phase).toBe("confirm");
+    expect(t.body.messages.map((m) => m.from)).toEqual(["agent", "customer", "agent"]);
     for (const value of Object.values(values)) expect(last(t.body)).toContain(value);
+    // eligibility before and before-reply (2 reads each) + one serviceability check
+    expect(c.api.requests.length - before).toBe(5);
     expect(c.spy.requests).toHaveLength(calls);
     expect(c.api.writes()).toHaveLength(0);
+  });
+
+  it("a concurrent turn that changes the awaited field records nothing from the form", async () => {
+    const c = await chat("ADDRESS_ISSUE");
+    let form: ReturnType<typeof submitStructuredAddress> | undefined;
+    const deps = {
+      ...c.deps,
+      beforeCommit: async () => void (form ??= submitStructuredAddress(c.e, c.deps, c.tenant, c.id, { pincode: "560037" })),
+    };
+    // Unparsable address text: the turn moves the conversation to "awaiting line1" while the form waits.
+    await handleMessage(c.e, deps, c.tenant, c.id, "Flat 9 sector 4 something road");
+    expect(await form!).toMatchObject({ kind: "error", status: 409, code: "TURN_SUPERSEDED" });
+    const v = (await c.view()).body;
+    expect(v).toMatchObject({ phase: "collecting", addressFields: ["line1", "landmark", "pincode"] });
+    expect(v.messages).toHaveLength(3);
+    expect(v.messages.map((m) => m.text).join()).not.toContain("560037");
   });
 
   it("keeps the customer's language: Latin address text does not switch a Tamil chat to English", async () => {

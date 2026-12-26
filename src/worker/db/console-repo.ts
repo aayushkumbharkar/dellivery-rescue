@@ -181,6 +181,15 @@ export function auditStmt(db: D1Database, a: AuditEntry, when: { sql: string; bi
 /** SQL fragment: no audit row yet carries this request id for this target. */
 export const UNUSED_REQUEST_SQL = "NOT EXISTS (SELECT 1 FROM audit_events WHERE tenant_id = ? AND action = ? AND target_id = ? AND json_extract(detail_json, '$.request_id') = ?)";
 
+/** The audit row an operator already wrote for this request id, if any. */
+export async function auditByRequest(db: D1Database, tenantId: string, action: string, targetId: string, requestId: string): Promise<{ actorId: string; detail: Record<string, unknown> } | null> {
+  const r = await db
+    .prepare("SELECT actor_id, detail_json FROM audit_events WHERE tenant_id = ? AND action = ? AND target_id = ? AND json_extract(detail_json, '$.request_id') = ? LIMIT 1")
+    .bind(tenantId, action, targetId, requestId)
+    .first<{ actor_id: string; detail_json: string }>();
+  return r ? { actorId: r.actor_id, detail: JSON.parse(r.detail_json) as Record<string, unknown> } : null;
+}
+
 // ---------------------------------------------------------------- metrics
 
 export async function metricFacts(

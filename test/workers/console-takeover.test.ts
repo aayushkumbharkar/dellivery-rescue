@@ -115,8 +115,9 @@ describe("takeover and release guards", () => {
     await take(r, c.id);
     const requestId = crypto.randomUUID();
     const both = await Promise.all([send(r, c.id, "We will call you shortly.", requestId), send(r, c.id, "We will call you shortly.", requestId)]);
-    expect(both.map((x) => x.status).sort()).toEqual([200, 409]);
-    expect((await send(r, c.id, "We will call you shortly.", requestId)).body.error.code).toBe("DUPLICATE_REQUEST");
+    expect(both.map((x) => x.status)).toEqual([200, 200]);
+    expect(both[1]!.body).toEqual(both[0]!.body);
+    expect((await send(r, c.id, "We will call you shortly.", requestId)).body).toEqual(both[0]!.body);
     expect((await send(r, c.id, "You will get a full refund")).body.error.code).toBe("FORBIDDEN_PROMISE");
     expect((await r.messages(c.id)).filter((m) => m.sender === "operator")).toHaveLength(1);
     expect((await timeline(r, c.id)).filter((e) => e.event_type === "message_outbound" && e.actor === "operator")).toHaveLength(1);

@@ -1,6 +1,6 @@
 /**
  * Customer chat, opened from a signed link: /c#<token> (preferred: the fragment
- * is never sent to a server) or /c/<token>. Everything shown about the order
+ * is never sent to a server); /c/<token> is redirected to it. Everything shown about the order
  * comes from the server; the page itself never claims that anything succeeded.
  */
 import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
@@ -9,11 +9,17 @@ import type { Language } from "../../shared/contracts/domain";
 import { AddressForm } from "./AddressForm";
 import { getConversation, sendAddress, sendMessage, sendStop, type ChatResult } from "./api";
 import { htmlLang, STRINGS, type ChatStrings } from "./strings";
+import { readChatLocation } from "./token";
 import "./chat.css";
 
 const POLL_MS = 10_000;
 
-const tokenFromLocation = (): string => window.location.hash.slice(1) || window.location.pathname.replace(/^\/c\/?/, "");
+/** Reads the token, first moving a /c/<token> address into the fragment form. */
+function tokenFromLocation(): string {
+  const { token, redirect } = readChatLocation(window.location.pathname, window.location.hash);
+  if (redirect) window.history.replaceState(null, "", redirect);
+  return token;
+}
 
 const browserLanguage = (): Language => (navigator.language.startsWith("hi") ? "hi" : navigator.language.startsWith("ta") ? "ta" : "en");
 

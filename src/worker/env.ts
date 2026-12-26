@@ -42,7 +42,7 @@ export function evalApiEnabled(env: Pick<AppEnv, "EVAL_API_ENABLED">): boolean {
   return env.EVAL_API_ENABLED === "true";
 }
 
-function isBase64Key32(v: string | undefined): boolean {
+export function isBase64Key32(v: string | undefined): boolean {
   if (!v) return false;
   try {
     return atob(v).length === 32;

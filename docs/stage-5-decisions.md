@@ -3,10 +3,10 @@
 ## Signed links
 
 - Token: `b64url([1, tenantId, conversationId, expiresAt]) . b64url(HMAC-SHA256(CHAT_LINK_SECRET, "chat-link:v1." + payload))`, compared without early exit (`src/worker/chat/link.ts`).
-- Link form: `/c#<token>`. The fragment is never sent to a server, so the token does not reach request logs; the UI sends it as `Authorization: Bearer`. `/c/<token>` is also accepted.
+- Link form: `/c#<token>`. The fragment is never sent to a server, so the token does not reach request logs; the UI sends it as `Authorization: Bearer`, and the API accepts it nowhere else. A `/c/<token>` address is replaced by `/c#<token>` in the browser before any API call (the page request itself has already carried it to the asset server, so only the fragment form is ever issued).
 - **[ASSUMPTION]** A link lives 72 hours (`DEFAULT_CHAT_LINK_TTL_MS`).
 - **[ASSUMPTION]** There is no per-link revocation. STOP, eligibility and case closure still apply on every turn; rotating `CHAT_LINK_SECRET` invalidates all links.
-- No HTTP route mints links: an unauthenticated one would hand out conversations. `createChatLink` is for an authenticated sender (console / outbound channel), which does not exist yet.
+- Links are issued by `POST /api/console/conversations/:id/link` (operator session, own tenant), which writes a `console.chat_link_issued` audit row without the token. See the Stage 6 decisions. No unauthenticated route mints links.
 
 ## API
 
@@ -14,17 +14,12 @@
 
 ## Structured address form
 
-No engine or service change. See the header of `src/worker/chat/address.ts`.
+`submitStructuredAddress` (`src/worker/conversations/service.ts`) applies all submitted fields in ONE turn under the turn lease, through `ConversationEngine.submitAddress`: no gateway or model call, the same pincode and serviceability checks, the same single readback, and a write only after a bare confirmation.
 
-- One composed message when the existing cue grammar reads back exactly the submitted values without changing the language (typical: line1 contains a number and no landmark-like part).
-- Otherwise, or when the engine is already asking for a field, one turn per field through `extract.ts` state-directed capture.
-- Every address turn uses the local rule classifier in place of the configured provider, so form text is never sent to a model.
-
-**Limitations**
-
-- Field-by-field from an idle conversation is four turns of about four TMS reads each. With the 18-per-minute interactive budget it can stop part-way with `503 TMS_RATE_LIMITED`; the stored fields remain and resubmitting finishes it.
-- The check of which field is being asked happens before `handleMessage` takes the turn lease. A concurrent turn can move the conversation in between; the value is then processed as free text by the local classifier (never a model, never a write without a readback and yes).
-- The durable fix is one service operation that applies all fields in a single leased turn.
+- Under the lease: if the conversation no longer takes an address, `409 ADDRESS_NOT_EXPECTED`; if it now needs a field the form did not send, `409 TURN_SUPERSEDED`. Nothing is recorded in either case.
+- The submitted values are stored as one customer message (comma separated, encrypted like any message).
+- The turn makes 5 TMS calls: eligibility before and before the reply (2 reads each) and one serviceability check.
+- **[ASSUMPTION]** Form values are address data only: they are not read for STOP or opt-out wording.
 
 ## UI
 

@@ -6,24 +6,34 @@
  */
 import { detectLanguage } from "../../domain/conversation/language";
 import { ConversationRepository } from "../db/conversation-repo";
-import { auditStmt, UNUSED_REQUEST_SQL } from "../db/console-repo";
+import { auditByRequest, auditStmt, UNUSED_REQUEST_SQL } from "../db/console-repo";
 import { GUARD_SQL, guardBinds } from "../db/commit-guard";
 import { sanitizeDetail } from "../db/timeline";
 import type { ServiceDeps } from "../conversations/service";
-import type { AppEnv } from "../env";
+import { isBase64Key32, type AppEnv } from "../env";
 import { promisesForbiddenOffer } from "./output-guard";
 import { SUPPRESSED_SQL } from "./takeover-rules";
 
 export type SendResult =
   | { ok: true; messageId: string }
-  | { ok: false; code: "CONVERSATION_NOT_FOUND" | "NOT_TAKEN_OVER" | "FORBIDDEN_PROMISE" | "OPTED_OUT" | "DUPLICATE_REQUEST" | "CONVERSATION_BUSY" };
+  | { ok: false; code: "CONVERSATION_NOT_FOUND" | "NOT_TAKEN_OVER" | "FORBIDDEN_PROMISE" | "OPTED_OUT" | "DUPLICATE_REQUEST" | "CONVERSATION_BUSY" | "CONFIG_INVALID" };
 
 const ACTION = "console.message_sent";
 
 export async function operatorSend(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string, text: string, requestId: string): Promise<SendResult> {
-  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY ?? "");
+  if (!isBase64Key32(env.DATA_ENCRYPTION_KEY)) return { ok: false, code: "CONFIG_INVALID" };
+  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
   const first = await repo.get(tenantId, conversationId);
   if (!first) return { ok: false, code: "CONVERSATION_NOT_FOUND" };
+  /** A repeated request id answers with what was stored, for the same operator and text only. */
+  const replay = async (): Promise<SendResult | null> => {
+    const seen = await auditByRequest(env.DB, tenantId, ACTION, conversationId, requestId);
+    if (!seen) return null;
+    const stored = (await repo.listMessages(tenantId, conversationId)).find((m) => m.id === seen.detail.message_id);
+    return seen.actorId === operatorId && stored?.text === text ? { ok: true, messageId: stored.id } : { ok: false, code: "DUPLICATE_REQUEST" };
+  };
+  const earlier = await replay();
+  if (earlier) return earlier;
   if (first.state !== "human_takeover" || first.takeover_operator_id !== operatorId) return { ok: false, code: "NOT_TAKEN_OVER" };
   if (promisesForbiddenOffer(text)) return { ok: false, code: "FORBIDDEN_PROMISE" };
 
@@ -54,9 +64,9 @@ export async function operatorSend(env: AppEnv, deps: ServiceDeps, tenantId: str
       auditStmt(env.DB, { tenantId, actorId: operatorId, action: ACTION, targetType: "conversation", targetId: conversationId, detail: { request_id: requestId, message_id: msg.id }, at: now }, guard),
     ]);
     if ((res[0]?.meta.changes ?? 0) > 0) return { ok: true, messageId: msg.id };
-    // Refused by the head: name why, from current state.
-    const used = await env.DB.prepare(`SELECT ${UNUSED_REQUEST_SQL} AS unused`).bind(...request).first<{ unused: number }>();
-    if (!used?.unused) return { ok: false, code: "DUPLICATE_REQUEST" };
+    // Refused by the head: name why, from current state. A concurrent twin may have stored it.
+    const twin = await replay();
+    if (twin) return twin;
     const opted = await env.DB.prepare(`SELECT ${SUPPRESSED_SQL} AS hit FROM conversations WHERE tenant_id = ? AND id = ?`).bind(tenantId, conversationId).first<{ hit: number }>();
     return { ok: false, code: opted?.hit ? "OPTED_OUT" : "NOT_TAKEN_OVER" };
   } finally {

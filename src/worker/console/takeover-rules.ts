@@ -51,28 +51,30 @@ export async function takeoverBlocker(db: D1Database, conv: ConversationRow | nu
   return null;
 }
 
+/** A verified write settled the matter: an RTO, a standing booking, or the holder's own operator write. */
+export const SETTLED_SQL = `EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = conversations.tenant_id AND a.shipment_id = conversations.shipment_id AND a.status = 'verified'
+  AND (a.action_type = 'rto' OR (a.action_type = 'reattempt' AND a.consumed_at IS NULL) OR (a.created_by = 'operator' AND a.verified_at >= conversations.takeover_at)))`;
+
+export const SHIPMENT_RTO_SQL = `EXISTS (SELECT 1 FROM shipments s WHERE s.tenant_id = conversations.tenant_id AND s.id = conversations.shipment_id
+  AND (s.rto_verified_at IS NOT NULL OR s.status = 'RTO_CONFIRMED'))`;
+
 /**
- * The state a release returns to (suppression is applied on top, inside the UPDATE). The agent gets
- * the conversation back only if nothing finished it meanwhile and it was live when taken over.
+ * Where a release goes when nothing has settled the conversation. Suppression, SETTLED_SQL and
+ * SHIPMENT_RTO_SQL are applied on top, inside the UPDATE. The agent gets the conversation back only
+ * if it was live when taken over.
  */
 export async function releaseTarget(db: D1Database, conv: ConversationRow): Promise<{ state: ConversationRow["state"]; code: string | null }> {
   const f = await db
     .prepare(
-      `SELECT c.takeover_prior_state AS prior, n.tms_status AS tms, s.status AS ship, s.rto_verified_at AS rto_at,
-         EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = c.tenant_id AND a.shipment_id = c.shipment_id AND a.action_type = 'rto' AND a.status = 'verified') AS rto,
-         EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = c.tenant_id AND a.shipment_id = c.shipment_id AND a.status = 'verified'
-           AND ((a.action_type = 'reattempt' AND a.consumed_at IS NULL) OR (a.created_by = 'operator' AND a.verified_at >= c.takeover_at))) AS booked
-       FROM conversations c JOIN ndr_cases n ON n.tenant_id = c.tenant_id AND n.id = c.case_id JOIN shipments s ON s.tenant_id = c.tenant_id AND s.id = c.shipment_id
+      `SELECT c.takeover_prior_state AS prior, n.tms_status AS tms
+       FROM conversations c JOIN ndr_cases n ON n.tenant_id = c.tenant_id AND n.id = c.case_id
        WHERE c.tenant_id = ? AND c.id = ?`,
     )
     .bind(conv.tenant_id, conv.id)
-    .first<{ prior: string | null; tms: string | null; ship: string; rto_at: number | null; rto: number; booked: number }>();
-  if (!f) return { state: "escalated", code: null };
-  if (f.rto || f.booked) return { state: "verified_closed", code: null };
-  if (f.rto_at !== null || f.ship === "RTO_CONFIRMED") return { state: "ineligible", code: "SHIPMENT_RTO" };
-  if (f.prior === "needs_ops_review") return { state: "needs_ops_review", code: null };
+    .first<{ prior: string | null; tms: string | null }>();
+  if (f?.prior === "needs_ops_review") return { state: "needs_ops_review", code: null };
   // Unknown history is not handed to the agent.
-  if (f.prior === "escalated" || f.prior === null) return { state: "escalated", code: null };
+  if (!f || f.prior === "escalated" || f.prior === null) return { state: "escalated", code: null };
   if (f.tms === "closed") return { state: "ineligible", code: "NDR_CLOSED" };
   return { state: "awaiting_reply", code: null };
 }

@@ -23,6 +23,7 @@ import {
 } from "../console/auth";
 import { maskMessage, maskName, maskPhone, maskPincode } from "../console/masking";
 import { computeMetrics } from "../console/metrics";
+import { chatLinkPath, createChatLink, DEFAULT_CHAT_LINK_TTL_MS } from "../chat/link";
 import { operatorAction, OperatorActionSchema } from "../console/operator-actions";
 import { operatorSend } from "../console/operator-send";
 import { takeoverBlocker } from "../console/takeover-rules";
@@ -30,7 +31,7 @@ import { auditStmt, getCase, listBrands, listCases, metricFacts, shipmentTimelin
 import { ConversationRepository, type ConversationRow } from "../db/conversation-repo";
 import { D1ActionLedger } from "../db/d1-action-ledger";
 import { MAX_MESSAGE_CHARS, releaseConversation, takeoverConversation, type ServiceDeps } from "../conversations/service";
-import type { AppEnv } from "../env";
+import { isBase64Key32, type AppEnv } from "../env";
 
 type Ctx = Context<{ Bindings: AppEnv; Variables: { operator: Operator } }>;
 
@@ -59,6 +60,7 @@ const MESSAGES: Record<string, string> = {
   NOT_SERVICEABLE: "That pincode is not serviceable",
   SERVICEABILITY_UNKNOWN: "Serviceability could not be checked; nothing was written",
   CREDENTIAL_UNAVAILABLE: "No usable TMS credential for this case",
+  NO_CONTACT_IDENTITY: "No phone identity is on record, so an opt-out cannot be recorded; nothing was changed",
 };
 
 const fail = (c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 415 | 422 | 503, code: string, message?: string) =>
@@ -210,13 +212,28 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     return c.json({ ok: true });
   });
 
+  // M6: a link acts as the customer and shows the chat unmasked, so it needs the reveal roles.
+  r.post("/conversations/:id/link", async (c) => {
+    const op = c.get("operator");
+    if (op.role !== "ops_lead" && op.role !== "admin") return fail(c, 403, "FORBIDDEN");
+    if (!isBase64Key32(c.env.CHAT_LINK_SECRET)) return fail(c, 503, "CONFIG_INVALID");
+    const conv = await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).get(op.tenantId, c.req.param("id"));
+    if (!conv) return fail(c, 404, "CONVERSATION_NOT_FOUND");
+    const now = depsFor().clock.now();
+    const expiresAt = now + DEFAULT_CHAT_LINK_TTL_MS;
+    const token = await createChatLink(c.env.CHAT_LINK_SECRET!, { tenantId: op.tenantId, conversationId: conv.id }, expiresAt);
+    // Audit first: a link that cannot be recorded is not handed out. The token is never stored or logged.
+    await auditStmt(c.env.DB, { tenantId: op.tenantId, actorId: op.id, action: "console.chat_link_issued", targetType: "conversation", targetId: conv.id, detail: { expires_at: expiresAt }, at: now }).run();
+    return c.json({ path: chatLinkPath(token), expiresAt });
+  });
+
   r.post("/conversations/:id/messages", async (c) => {
     const b = await body(c, SendBody);
     if (b instanceof Response) return b;
     const op = c.get("operator");
     const res = await operatorSend(c.env, depsFor(), op.tenantId, c.req.param("id"), op.id, b.text, b.requestId);
     if (res.ok) return c.json({ messageId: res.messageId });
-    const status = res.code === "CONVERSATION_NOT_FOUND" ? 404 : res.code === "FORBIDDEN_PROMISE" ? 422 : 409;
+    const status = res.code === "CONVERSATION_NOT_FOUND" ? 404 : res.code === "FORBIDDEN_PROMISE" ? 422 : res.code === "CONFIG_INVALID" ? 503 : 409;
     return fail(c, status, res.code);
   });
 

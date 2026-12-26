@@ -31,7 +31,7 @@ describe("operator actions", () => {
     const requestId = crypto.randomUUID();
     const res = await act(r, c.caseId, reattempt, requestId);
     expect(res.body).toMatchObject({ outcome: "verified", actionType: "reattempt" });
-    expect((await act(r, c.caseId, reattempt, requestId)).body.error.code).toBe("DUPLICATE_REQUEST");
+    expect((await act(r, c.caseId, reattempt, requestId)).body).toEqual(res.body);
     expect((await act(r, c.caseId, reattempt)).body.outcome).toBe("blocked");
     expect(r.api.writes(c.n.awb)).toHaveLength(1);
     expect((await ledger(r, c.shipmentId))[0]).toEqual({ action_type: "reattempt", status: "verified", created_by: "operator" });

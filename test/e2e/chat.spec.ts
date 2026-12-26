@@ -159,7 +159,12 @@ for (const lang of LANGS) {
 
 test("Stop messages: asks first, opts out once, and removes the composer; /c/<token> works too", async ({ page }) => {
   const { n, token } = await newChat("CUSTOMER_NOT_REACHABLE", "en");
+  const requested: string[] = [];
+  page.on("request", (q) => requested.push(q.url()));
   await page.goto(`${BASE}/c/${token}`);
+  await expect(page).toHaveURL(`${BASE}/c#${token}`);
+  await expect(agentMessages(page)).toHaveCount(1);
+  expect(requested.filter((u) => u.includes("/api/") && u.includes(token))).toEqual([]);
   await page.getByRole("button", { name: "Stop messages" }).click();
   expect(api.writes(n.awb)).toHaveLength(0);
   await page.getByRole("button", { name: "Yes, stop" }).click();

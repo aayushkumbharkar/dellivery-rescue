@@ -12,16 +12,17 @@
 import { z } from "zod";
 import { ActionExecutor, type ExecuteResult } from "../../domain/ledger/executor";
 import { resolveOptOutScope } from "../../domain/optout/scope";
+import { encryptField, hmacSha256Hex } from "../../domain/privacy/crypto";
 import { SlotSchema } from "../../shared/contracts/tms";
 import type { TmsPort } from "../../tms/port";
 import { loadActiveBrandConfig } from "../db/brand-config-repo";
-import { auditStmt, getCase, UNUSED_REQUEST_SQL, type CaseDetailRow } from "../db/console-repo";
+import { auditByRequest, auditStmt, getCase, UNUSED_REQUEST_SQL, type CaseDetailRow } from "../db/console-repo";
 import { ConversationRepository } from "../db/conversation-repo";
 import { D1ActionLedger } from "../db/d1-action-ledger";
 import { D1SuppressionStore } from "../db/d1-suppression-store";
 import { timelineStmt } from "../db/timeline";
 import type { ServiceDeps } from "../conversations/service";
-import { evalApiEnabled, type AppEnv } from "../env";
+import { evalApiEnabled, isBase64Key32, type AppEnv } from "../env";
 import { credentialStore, tmsClientForKey } from "../tms/client-factory";
 import type { Operator } from "./auth";
 
@@ -41,6 +42,7 @@ export type ActionResponse =
   | { ok: false; status: 404 | 409 | 422 | 503; code: string };
 
 const ACTION = "console.action_requested";
+const COMPLETED = "console.action_completed";
 const AGENT_STATES = new Set(["opened", "awaiting_reply", "collecting_fields", "awaiting_confirmation", "executing"]);
 
 const payloadOf = (a: OperatorAction): Record<string, unknown> => {
@@ -60,17 +62,29 @@ const payloadOf = (a: OperatorAction): Record<string, unknown> => {
 
 export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operator, caseId: string, action: OperatorAction, requestId: string): Promise<ActionResponse> {
   const fail = (status: 404 | 409 | 422 | 503, code: string): ActionResponse => ({ ok: false, status, code });
+  if (!isBase64Key32(env.DATA_ENCRYPTION_KEY)) return fail(503, "CONFIG_INVALID");
   const tenantId = op.tenantId;
   const c = await getCase(env.DB, tenantId, caseId);
   if (!c) return fail(404, "CASE_NOT_FOUND");
-  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY ?? "");
+  // A repeated request id replays the stored outcome: same operator and same action only. The
+  // fingerprint is keyed because an address is part of the action.
+  const fingerprint = await hmacSha256Hex(env.IDENTITY_HMAC_KEY!, `console-request:v1|${tenantId}|${JSON.stringify(action)}`);
+  const seen = await auditByRequest(env.DB, tenantId, ACTION, caseId, requestId);
+  if (seen) {
+    const done = seen.actorId === op.id && seen.detail.fingerprint === fingerprint ? await auditByRequest(env.DB, tenantId, COMPLETED, caseId, requestId) : null;
+    // No completion row: still running, or it failed part-way. Nothing is claimed either way.
+    return done ? { ok: true, result: storedResult(done.detail) } : fail(409, "DUPLICATE_REQUEST");
+  }
+  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
   const conv = await repo.latestForCase(tenantId, caseId);
   const isOptOut = action.type === "opt_out";
   const contactHmac = conv?.contact_hmac ?? c.phone_hmac ?? "";
+  // M6.4: an opt-out must hold even if the TMS call fails, so it has to be recordable locally first.
+  if (isOptOut && !contactHmac && resolveOptOutScope({ tenantKind: op.tenantKind, evalApiEnabled: evalApiEnabled(env) }) === "contact") return fail(422, "NO_CONTACT_IDENTITY");
   const suppression = new D1SuppressionStore(env.DB, deps.clock);
   const suppressed = async () =>
     (await suppression.isSuppressed({ tenantId, brandId: c.brand_id, contactHmac, shipmentId: c.shipment_id })) ||
-    (await new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY ?? "").localState(tenantId, c.shipment_id)).verifiedOptOut;
+    (await new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!).localState(tenantId, c.shipment_id)).verifiedOptOut;
 
   if (!isOptOut) {
     if (conv && AGENT_STATES.has(conv.state)) return fail(409, "TAKEOVER_REQUIRED");
@@ -94,7 +108,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
   // Claim the request id: a double click or a retried request executes once.
   const claim = await auditStmt(
     env.DB,
-    { tenantId, actorId: op.id, action: ACTION, targetType: "case", targetId: caseId, detail: { request_id: requestId, action_type: action.type }, at: now },
+    { tenantId, actorId: op.id, action: ACTION, targetType: "case", targetId: caseId, detail: { request_id: requestId, action_type: action.type, fingerprint }, at: now },
     { sql: UNUSED_REQUEST_SQL, binds: [tenantId, ACTION, caseId, requestId] },
   ).run();
   if ((claim.meta.changes ?? 0) === 0) return fail(409, "DUPLICATE_REQUEST");
@@ -110,7 +124,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     // A STOP that lands after the check above still wins over a recovery write.
     write: async (type, awb, body, idem) => (type !== "opt_out" && (await suppressed()) ? { kind: "rejected", status: 409, code: "OPTED_OUT" } : client.write(type, awb, body, idem)),
   };
-  const result = await new ActionExecutor(port, new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY ?? ""), deps.clock).execute({
+  const result = await new ActionExecutor(port, new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!), deps.clock).execute({
     tenantId,
     shipmentId: c.shipment_id,
     awb: c.awb,
@@ -119,8 +133,28 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     payload: payloadOf(action),
     createdBy: "operator",
   });
-  await recordResult(env, deps, tenantId, c, action, result, tl);
+  const completed = auditStmt(env.DB, {
+    tenantId,
+    actorId: op.id,
+    action: COMPLETED,
+    targetType: "case",
+    targetId: caseId,
+    detail: { request_id: requestId, action_type: result.actionType, outcome: result.outcome, code: result.code ?? null, action_id: result.actionId ?? null, reconciled: result.reconciled ?? false },
+    at: deps.clock.now(),
+  });
+  await recordResult(env, deps, tenantId, c, action, result, tl, completed);
   return { ok: true, result };
+}
+
+/** The stored outcome of an earlier request. The payment link is not stored, so it is not replayed. */
+function storedResult(d: Record<string, unknown>): ExecuteResult {
+  return {
+    outcome: d.outcome as ExecuteResult["outcome"],
+    actionType: d.action_type as ExecuteResult["actionType"],
+    reconciled: d.reconciled === true,
+    ...(typeof d.code === "string" ? { code: d.code } : {}),
+    ...(typeof d.action_id === "string" ? { actionId: d.action_id } : {}),
+  };
 }
 
 type Tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>) => D1PreparedStatement;
@@ -128,10 +162,8 @@ type Tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: R
 /** Local suppression FIRST (M6.4); it holds even if the TMS call then fails. Live conversations end. */
 async function recordOptOut(env: AppEnv, deps: ServiceDeps, op: Operator, c: CaseDetailRow, conversationId: string | null, contactHmac: string, tl: Tl): Promise<void> {
   const scope = resolveOptOutScope({ tenantKind: op.tenantKind, evalApiEnabled: evalApiEnabled(env) });
-  // Without a contact identity only a shipment scope can be recorded (evaluator tenants).
-  if (scope === "shipment" || contactHmac) {
-    await new D1SuppressionStore(env.DB, deps.clock).record({ tenantId: op.tenantId, brandId: c.brand_id, scope, contactHmac, shipmentId: c.shipment_id, source: "operator" });
-  }
+  // operatorAction has already refused a contact scope with no contact identity.
+  await new D1SuppressionStore(env.DB, deps.clock).record({ tenantId: op.tenantId, brandId: c.brand_id, scope, contactHmac, shipmentId: c.shipment_id, source: "operator" });
   const now = deps.clock.now();
   await env.DB.batch([
     env.DB.prepare(
@@ -146,11 +178,14 @@ async function recordOptOut(env: AppEnv, deps: ServiceDeps, op: Operator, c: Cas
 }
 
 /** Timeline for the outcome and, only when VERIFIED, the local mirror of the shipment and case. */
-async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c: CaseDetailRow, action: OperatorAction, r: ExecuteResult, tl: Tl): Promise<void> {
-  if (r.outcome === "noop") return;
+async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c: CaseDetailRow, action: OperatorAction, r: ExecuteResult, tl: Tl, completed: D1PreparedStatement): Promise<void> {
+  if (r.outcome === "noop") {
+    await completed.run();
+    return;
+  }
   const now = deps.clock.now();
   const eventType = r.outcome === "verified" ? "action_verified" : r.outcome === "needs_human_review" ? "action_needs_human_review" : r.outcome === "failed" ? "action_failed" : "policy_denied";
-  const stmts = [tl(eventType, { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false })];
+  const stmts = [completed, tl(eventType, { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false })];
   const run = (sql: string, ...b: unknown[]) => stmts.push(env.DB.prepare(sql).bind(...b));
   if (r.outcome === "verified") {
     const ship = (set: string, ...b: unknown[]) => run(`UPDATE shipments SET ${set}, updated_at = ? WHERE tenant_id = ? AND id = ?`, ...b, now, tenantId, c.shipment_id);
@@ -158,6 +193,11 @@ async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c:
     else if (action.type === "rto") ship("status = 'RTO_CONFIRMED', rto_verified_at = COALESCE(rto_verified_at, ?), next_attempt_date = NULL, next_attempt_slot = NULL", now);
     else if (action.type === "payment_mode") ship("payment_mode = 'PREPAID_PENDING'");
     else if (action.type === "opt_out") ship("opted_out = 1");
+    else if (action.type === "address_update") {
+      // The same shape and binding the ingestor writes.
+      const { line1, landmark, city, pincode } = action;
+      ship("address_ct = ?", await encryptField(env.DATA_ENCRYPTION_KEY!, JSON.stringify({ line1, landmark, city, pincode }), `shipment.address:${tenantId}:${c.shipment_id}`));
+    }
     if (action.type !== "opt_out") {
       run("UPDATE ndr_cases SET status = 'resolved', outcome = ?, updated_at = ? WHERE tenant_id = ? AND id = ?", action.type === "reattempt" ? "reattempt_scheduled" : action.type, now, tenantId, c.id);
     }

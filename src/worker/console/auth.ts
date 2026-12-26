@@ -8,13 +8,12 @@
  *    (session_epoch) are refused.
  */
 import { hmacSha256Hex } from "../../domain/privacy/crypto";
-import { ACCESS_KEY_RE, b64url, type SessionClaims } from "./session";
+import { accessKeyMessage, operatorRecords, type NewOperator, type OperatorRole } from "./provisioning";
+import { ACCESS_KEY_RE, type SessionClaims } from "./session";
 
 export * from "./session";
 
-const normalizeEmail = (e: string) => e.trim().toLowerCase();
-
-export type OperatorRole = "ops_agent" | "ops_lead" | "admin";
+export type { OperatorRole };
 
 export interface Operator {
   id: string;
@@ -24,22 +23,13 @@ export interface Operator {
   tenantKind: "production" | "evaluator";
 }
 
-export const accessKeyHash = (identityHmacKeyB64: string, accessKey: string) => hmacSha256Hex(identityHmacKeyB64, `operator-key:v1|${accessKey}`);
+export const accessKeyHash = (identityHmacKeyB64: string, accessKey: string) => hmacSha256Hex(identityHmacKeyB64, accessKeyMessage(accessKey));
 
 /** Creates an operator in an EXISTING tenant and returns the access key once. It is never stored. */
-export async function provisionOperator(
-  db: D1Database,
-  identityHmacKeyB64: string,
-  o: { tenantId: string; email: string; displayName: string; role: OperatorRole; now: number },
-): Promise<{ userId: string; accessKey: string }> {
-  const userId = `usr_${crypto.randomUUID().replaceAll("-", "")}`;
-  const accessKey = `drk_${b64url(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))}`;
-  const emailHmac = await hmacSha256Hex(identityHmacKeyB64, `operator-email:v1|${o.tenantId}|${normalizeEmail(o.email)}`);
-  await db.batch([
-    db.prepare("INSERT INTO users (id, tenant_id, email_hmac, display_name, role, created_at) VALUES (?, ?, ?, ?, ?, ?)").bind(userId, o.tenantId, emailHmac, o.displayName, o.role, o.now),
-    db.prepare("INSERT INTO operator_credentials (user_id, tenant_id, access_key_hash, created_at) VALUES (?, ?, ?, ?)").bind(userId, o.tenantId, await accessKeyHash(identityHmacKeyB64, accessKey), o.now),
-  ]);
-  return { userId, accessKey };
+export async function provisionOperator(db: D1Database, identityHmacKeyB64: string, o: NewOperator): Promise<{ userId: string; accessKey: string }> {
+  const made = await operatorRecords(hmacSha256Hex, identityHmacKeyB64, o);
+  await db.batch(made.statements.map((s) => db.prepare(s.sql).bind(...s.params)));
+  return { userId: made.userId, accessKey: made.accessKey };
 }
 
 interface UserRow {
