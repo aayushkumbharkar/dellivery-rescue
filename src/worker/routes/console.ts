@@ -1,0 +1,353 @@
+/**
+ * Ops console API, /api/console/* (M5). Every route except login needs a valid operator session,
+ * and the tenant always comes from that session, never from the request. Errors use
+ * {error:{code,message}} with codes only; request bodies and message text are never logged.
+ */
+import { Hono, type Context } from "hono";
+import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { z } from "zod";
+import { createLogger } from "../../domain/logging/logger";
+import { decryptField } from "../../domain/privacy/crypto";
+import { istDate, isValidCalendarDate, systemClock } from "../../domain/time/ist";
+import { LanguageSchema } from "../../shared/contracts/domain";
+import {
+  isSessionSecret,
+  operatorByAccessKey,
+  operatorForSession,
+  revokeSessions,
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  signSession,
+  verifySession,
+  type Operator,
+} from "../console/auth";
+import { maskMessage, maskName, maskPhone, maskPincode } from "../console/masking";
+import { computeMetrics } from "../console/metrics";
+import { operatorAction, OperatorActionSchema } from "../console/operator-actions";
+import { operatorSend } from "../console/operator-send";
+import { takeoverBlocker } from "../console/takeover-rules";
+import { auditStmt, getCase, listBrands, listCases, metricFacts, shipmentTimeline, type CaseDetailRow, type CaseFilters } from "../db/console-repo";
+import { ConversationRepository, type ConversationRow } from "../db/conversation-repo";
+import { D1ActionLedger } from "../db/d1-action-ledger";
+import { MAX_MESSAGE_CHARS, releaseConversation, takeoverConversation, type ServiceDeps } from "../conversations/service";
+import type { AppEnv } from "../env";
+
+type Ctx = Context<{ Bindings: AppEnv; Variables: { operator: Operator } }>;
+
+/** [ASSUMPTION] "Silent mid-flow": the customer replied, then nothing for this long. */
+export const SILENT_AFTER_MS = 4 * 60 * 60_000;
+
+const MESSAGES: Record<string, string> = {
+  BAD_REQUEST: "Invalid request",
+  CONFIG_INVALID: "The console is not configured",
+  UNAUTHENTICATED: "Sign in required",
+  FORBIDDEN: "Not allowed",
+  UNSUPPORTED_MEDIA_TYPE: "Send application/json",
+  NOT_FOUND: "Not found",
+  CASE_NOT_FOUND: "Case not found",
+  CONVERSATION_NOT_FOUND: "Conversation not found",
+  CONVERSATION_CLOSED: "This conversation is finished and cannot be taken over",
+  CONVERSATION_BUSY: "The conversation is busy; try again",
+  OPTED_OUT: "The customer has opted out; nothing more may be sent or booked",
+  RTO_VERIFIED: "The return to origin is verified; this shipment is closed",
+  HELD_BY_ANOTHER_OPERATOR: "Another operator holds this conversation",
+  NOT_TAKEN_OVER: "Take over the conversation first",
+  TAKEOVER_REQUIRED: "The agent is handling this conversation; take it over first",
+  DUPLICATE_REQUEST: "This request was already processed",
+  FORBIDDEN_PROMISE: "Messages must not mention refunds, discounts, free delivery or cashback",
+  ACTION_DISABLED: "This brand does not allow that action",
+  NOT_SERVICEABLE: "That pincode is not serviceable",
+  SERVICEABILITY_UNKNOWN: "Serviceability could not be checked; nothing was written",
+  CREDENTIAL_UNAVAILABLE: "No usable TMS credential for this case",
+};
+
+const fail = (c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 415 | 422 | 503, code: string, message?: string) =>
+  c.json({ error: { code, message: message ?? MESSAGES[code] ?? "Error" } }, status);
+
+async function body<T extends z.ZodType>(c: Ctx, schema: T): Promise<z.infer<T> | Response> {
+  let raw: unknown;
+  try {
+    raw = await c.req.json();
+  } catch {
+    raw = undefined;
+  }
+  const p = schema.safeParse(raw);
+  // Field names only, never values.
+  return p.success ? (p.data as z.infer<T>) : fail(c, 400, "BAD_REQUEST", `Invalid or missing field(s): ${p.error.issues.map((i) => i.path.join(".") || "body").join(", ")}`);
+}
+
+const DateParam = z.string().refine(isValidCalendarDate, "date");
+const RangeShape = { brandId: z.string().max(64).optional(), from: DateParam.optional(), to: DateParam.optional() };
+const Bool = z.enum(["true", "false"]).transform((v) => v === "true");
+const CaseQuery = z
+  .object({
+    ...RangeShape,
+    reason: z.enum(["CUSTOMER_NOT_REACHABLE", "ADDRESS_ISSUE", "FUTURE_DELIVERY_REQUESTED", "CUSTOMER_REFUSED", "COD_NOT_READY", "UNKNOWN"]).optional(),
+    status: z.enum(["open", "in_progress", "resolved", "escalated", "closed", "needs_ops_review"]).optional(),
+    language: LanguageSchema.optional(),
+    awb: z.string().max(64).optional(),
+    escalated: Bool.optional(),
+    optedOut: Bool.optional(),
+    silent: Bool.optional(),
+    page: z.coerce.number().int().min(1).max(10_000).default(1),
+    pageSize: z.coerce.number().int().min(1).max(100).default(25),
+  })
+  .strict();
+const MetricsQuery = z.object(RangeShape).strict();
+
+/** IST calendar dates, both inclusive. */
+const range = (q: { from?: string | undefined; to?: string | undefined }) => ({
+  fromMs: q.from ? Date.parse(`${q.from}T00:00:00+05:30`) : undefined,
+  toMs: q.to ? Date.parse(`${q.to}T00:00:00+05:30`) + 86_400_000 : undefined,
+});
+
+const LoginBody = z.object({ accessKey: z.string().max(128) }).strict();
+const RevealBody = z.object({ reason: z.enum(["customer_callback", "address_correction", "complaint", "quality_review"]) }).strict();
+const SendBody = z.object({ requestId: z.uuid(), text: z.string().trim().min(1).max(MAX_MESSAGE_CHARS) }).strict();
+const ActionBody = z.object({ requestId: z.uuid(), action: OperatorActionSchema }).strict();
+
+export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
+  const r = new Hono<{ Bindings: AppEnv; Variables: { operator: Operator } }>();
+  const depsFor = (): ServiceDeps => ({ clock: systemClock, ...overrides });
+  const log = () => createLogger(overrides.logSink, { base: { component: "console" } });
+
+  r.use("*", async (c, next) => {
+    c.header("Cache-Control", "no-store");
+    if (!isSessionSecret(c.env.OPERATOR_SESSION_SECRET) || !c.env.DATA_ENCRYPTION_KEY || !c.env.IDENTITY_HMAC_KEY) return fail(c, 503, "CONFIG_INVALID");
+    if (c.req.method !== "GET") {
+      // CSRF: SameSite=Strict cookie, same-origin fetch metadata and a JSON content type.
+      const site = c.req.header("sec-fetch-site");
+      if (site && site !== "same-origin" && site !== "none") return fail(c, 403, "FORBIDDEN");
+      if (!c.req.header("content-type")?.startsWith("application/json")) return fail(c, 415, "UNSUPPORTED_MEDIA_TYPE");
+    }
+    if (c.req.path.endsWith("/api/console/login") && c.req.method === "POST") return next();
+    const token = getCookie(c, SESSION_COOKIE);
+    const claims = token ? await verifySession(c.env.OPERATOR_SESSION_SECRET, token, depsFor().clock.now()) : null;
+    const operator = claims ? await operatorForSession(c.env.DB, claims) : null;
+    if (!operator) return fail(c, 401, "UNAUTHENTICATED");
+    c.set("operator", operator);
+    await next();
+  });
+
+  const publicOperator = (o: Operator) => ({ id: o.id, displayName: o.displayName, role: o.role });
+  const cookie = { httpOnly: true, secure: true, sameSite: "Strict" as const, path: "/api/console" };
+
+  r.post("/login", async (c) => {
+    const b = await body(c, LoginBody);
+    if (b instanceof Response) return b;
+    const hit = await operatorByAccessKey(c.env.DB, c.env.IDENTITY_HMAC_KEY!, b.accessKey);
+    if (!hit) return fail(c, 401, "UNAUTHENTICATED");
+    const now = depsFor().clock.now();
+    const token = await signSession(c.env.OPERATOR_SESSION_SECRET!, { userId: hit.operator.id, tenantId: hit.operator.tenantId, epoch: hit.epoch, expiresAt: now + SESSION_TTL_MS });
+    setCookie(c, SESSION_COOKIE, token, { ...cookie, maxAge: SESSION_TTL_MS / 1000 });
+    log().info("console_login", { operator_id: hit.operator.id });
+    return c.json({ operator: publicOperator(hit.operator) });
+  });
+
+  r.post("/logout", async (c) => {
+    await revokeSessions(c.env.DB, c.get("operator"));
+    deleteCookie(c, SESSION_COOKIE, cookie);
+    return c.json({ ok: true });
+  });
+
+  r.get("/me", (c) => c.json({ operator: publicOperator(c.get("operator")) }));
+  r.get("/brands", async (c) => c.json({ brands: await listBrands(c.env.DB, c.get("operator").tenantId) }));
+
+  r.get("/cases", async (c) => {
+    const q = CaseQuery.safeParse(c.req.query());
+    if (!q.success) return fail(c, 400, "BAD_REQUEST", `Invalid query parameter(s): ${q.error.issues.map((i) => i.path.join(".") || "query").join(", ")}`);
+    const { page, pageSize, silent, from, to, ...rest } = q.data;
+    const filters: CaseFilters = { ...rest, ...range({ from, to }), silentBefore: silent ? depsFor().clock.now() - SILENT_AFTER_MS : undefined };
+    const res = await listCases(c.env.DB, c.get("operator").tenantId, filters, page, pageSize);
+    return c.json({ ...res, page, pageSize });
+  });
+
+  r.get("/cases/:caseId", async (c) => {
+    const row = await getCase(c.env.DB, c.get("operator").tenantId, c.req.param("caseId"));
+    return row ? c.json(await caseView(c.env, c.get("operator"), row, true)) : fail(c, 404, "CASE_NOT_FOUND");
+  });
+
+  r.post("/cases/:caseId/reveal", async (c) => {
+    const op = c.get("operator");
+    if (op.role !== "ops_lead" && op.role !== "admin") return fail(c, 403, "FORBIDDEN");
+    const b = await body(c, RevealBody);
+    if (b instanceof Response) return b;
+    const row = await getCase(c.env.DB, op.tenantId, c.req.param("caseId"));
+    if (!row) return fail(c, 404, "CASE_NOT_FOUND");
+    // Audit first: if it cannot be recorded, nothing is revealed.
+    await auditStmt(c.env.DB, { tenantId: op.tenantId, actorId: op.id, action: "console.pii_reveal", targetType: "case", targetId: row.id, detail: { reason: b.reason }, at: depsFor().clock.now() }).run();
+    return c.json(await caseView(c.env, op, row, false));
+  });
+
+  r.post("/cases/:caseId/actions", async (c) => {
+    const b = await body(c, ActionBody);
+    if (b instanceof Response) return b;
+    const res = await operatorAction(c.env, depsFor(), c.get("operator"), c.req.param("caseId"), b.action, b.requestId);
+    if (!res.ok) return fail(c, res.status, res.code);
+    const { outcome, actionType, code, actionId, reconciled, paymentLink } = res.result;
+    log().info("console_action", { operator_id: c.get("operator").id, action_type: actionType, outcome, code: code ?? null });
+    return c.json({ outcome, actionType, code: code ?? null, actionId: actionId ?? null, reconciled: reconciled ?? false, paymentLink: paymentLink ?? null });
+  });
+
+  r.post("/conversations/:id/takeover", async (c) => {
+    const op = c.get("operator");
+    const id = c.req.param("id");
+    const repo = new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!);
+    const blocked = await takeoverBlocker(c.env.DB, await repo.get(op.tenantId, id), op.id);
+    if (blocked) return fail(c, blocked === "CONVERSATION_NOT_FOUND" ? 404 : 409, blocked);
+    if (await takeoverConversation(c.env, depsFor(), op.tenantId, id, op.id)) return c.json({ ok: true });
+    // Lost a race between the check and the update: say why from the current state.
+    const why = await takeoverBlocker(c.env.DB, await repo.get(op.tenantId, id), op.id);
+    return fail(c, 409, why ?? "CONVERSATION_BUSY");
+  });
+
+  r.post("/conversations/:id/release", async (c) => {
+    const op = c.get("operator");
+    const id = c.req.param("id");
+    const conv = await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).get(op.tenantId, id);
+    if (!conv) return fail(c, 404, "CONVERSATION_NOT_FOUND");
+    if (!(await releaseConversation(c.env, depsFor(), op.tenantId, id, op.id))) return fail(c, 409, "NOT_TAKEN_OVER");
+    return c.json({ ok: true });
+  });
+
+  r.post("/conversations/:id/messages", async (c) => {
+    const b = await body(c, SendBody);
+    if (b instanceof Response) return b;
+    const op = c.get("operator");
+    const res = await operatorSend(c.env, depsFor(), op.tenantId, c.req.param("id"), op.id, b.text, b.requestId);
+    if (res.ok) return c.json({ messageId: res.messageId });
+    const status = res.code === "CONVERSATION_NOT_FOUND" ? 404 : res.code === "FORBIDDEN_PROMISE" ? 422 : 409;
+    return fail(c, status, res.code);
+  });
+
+  r.get("/metrics", async (c) => {
+    const q = MetricsQuery.safeParse(c.req.query());
+    if (!q.success) return fail(c, 400, "BAD_REQUEST");
+    const now = depsFor().clock.now();
+    const f = await metricFacts(c.env.DB, c.env.DATA_ENCRYPTION_KEY!, c.get("operator").tenantId, { brandId: q.data.brandId, ...range(q.data) });
+    return c.json({ range: { from: q.data.from ?? null, to: q.data.to ?? null }, metrics: computeMetrics(f.facts, { today: istDate(now), deliverySignalSeen: f.deliverySignalSeen, costMicroUsd: f.costMicroUsd }) });
+  });
+
+  r.all("*", (c) => fail(c, 404, "NOT_FOUND"));
+  return r;
+}
+
+// ---------------------------------------------------------------- case view
+
+/** Conversations whose free text may be an address: inbound text is withheld when masked. */
+function collectsAddress(row: CaseDetailRow, conv: ConversationRow, addressAction: boolean): boolean {
+  const f = JSON.parse(conv.collected_fields_json) as Record<string, unknown>;
+  return (
+    addressAction || row.reason_code === "ADDRESS_ISSUE" || conv.awaiting_field !== null || conv.workflow_stage === "address_update" || f.line1 === true || f.landmark === true || f.pincode === true
+  );
+}
+
+async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: boolean) {
+  const dataKey = env.DATA_ENCRYPTION_KEY!;
+  const t = op.tenantId;
+  const repo = new ConversationRepository(env.DB, dataKey);
+  const name = row.name_ct ? await decryptField(dataKey, row.name_ct, `customer.name:${t}:${row.customer_id}`) : null;
+  const phone = row.phone_ct ? await decryptField(dataKey, row.phone_ct, `customer_identifier.value:${t}:${row.identifier_id}`) : null;
+  const address = row.address_ct
+    ? (JSON.parse(await decryptField(dataKey, row.address_ct, `shipment.address:${t}:${row.shipment_id}`)) as { line1?: string; landmark?: string | null; city?: string; pincode?: string })
+    : null;
+
+  const ledger = new D1ActionLedger(env.DB, dataKey);
+  const ids = (await env.DB.prepare("SELECT id FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? ORDER BY created_at, rowid LIMIT 15").bind(t, row.shipment_id).all<{ id: string }>()).results;
+  const records = (await Promise.all(ids.map((a) => ledger.get(a.id)))).filter((a) => a !== null);
+
+  // Every value known for this case, so none of them survives masking.
+  const known: string[] = [name ?? "", phone ?? "", address?.line1 ?? "", address?.landmark ?? "", address?.pincode ?? ""];
+  for (const a of records) if (a.actionType === "address_update") known.push(...["line1", "landmark", "pincode"].map((k) => String(a.payload[k] ?? "")));
+
+  const convRows = (await env.DB.prepare("SELECT id FROM conversations WHERE tenant_id = ? AND case_id = ? ORDER BY rowid DESC LIMIT 3").bind(t, row.id).all<{ id: string }>()).results.reverse();
+  const conversations = [];
+  for (const { id } of convRows) {
+    const conv = (await repo.get(t, id))!;
+    const state = await repo.decryptState(conv);
+    const customer = await repo.decryptCustomer(conv);
+    const draft = state?.draftAddress;
+    const pending = state?.pending?.payload ?? {};
+    const sensitive = [
+      ...known,
+      customer?.name ?? "",
+      customer?.phone ?? "",
+      draft?.line1 ?? "",
+      draft?.landmark ?? "",
+      draft?.pincode ?? "",
+      String(pending.line1 ?? ""),
+      String(pending.landmark ?? ""),
+      String(pending.pincode ?? ""),
+    ];
+    const addressy = collectsAddress(row, conv, records.some((a) => a.actionType === "address_update"));
+    conversations.push({
+      id: conv.id,
+      channel: conv.channel,
+      state: conv.state,
+      language: conv.language,
+      takeoverBy: conv.takeover_operator_id,
+      reminderStatus: conv.reminder_status,
+      confirmationStatus: conv.confirmation_status,
+      collectedFields: JSON.parse(conv.collected_fields_json) as Record<string, unknown>,
+      messages: (await repo.listMessages(t, conv.id)).map((m) => ({
+        id: m.id,
+        direction: m.direction,
+        sender: m.sender,
+        at: m.createdAt,
+        text: masked ? maskMessage(m.text, sensitive, addressy && m.direction === "inbound") : m.text,
+      })),
+    });
+  }
+
+  return {
+    case: {
+      id: row.id,
+      awb: row.awb,
+      brandId: row.brand_id,
+      brand: row.brand,
+      reason: row.reason_code,
+      status: row.status,
+      outcome: row.outcome,
+      attemptNo: row.attempt_no,
+      attemptedAt: row.attempted_at,
+      eligibilityCode: row.eligibility_code,
+      createdAt: row.created_at,
+    },
+    shipment: {
+      status: row.shipment_status,
+      paymentMode: row.payment_mode,
+      codAmount: row.cod_amount,
+      nextAttempt: row.next_attempt_date ? { date: row.next_attempt_date, slot: row.next_attempt_slot } : null,
+      optedOut: !!row.opted_out,
+      rtoVerifiedAt: row.rto_verified_at,
+      lastReadAt: row.last_read_at,
+    },
+    customer: {
+      masked,
+      name: name && (masked ? maskName(name) : name),
+      phone: phone && (masked ? maskPhone(phone) : phone),
+      address: address && {
+        line1: masked ? "[hidden]" : (address.line1 ?? null),
+        landmark: address.landmark ? (masked ? "[hidden]" : address.landmark) : null,
+        city: address.city ?? null,
+        pincode: address.pincode ? (masked ? maskPincode(address.pincode) : address.pincode) : null,
+      },
+    },
+    conversations,
+    actions: records.map((a) => ({
+      id: a.id,
+      actionType: a.actionType,
+      status: a.status,
+      createdBy: a.createdBy,
+      attempts: a.attempts,
+      errorCode: a.lastErrorCode,
+      reviewReason: a.reviewReason,
+      date: typeof a.payload.date === "string" ? a.payload.date : null,
+      slot: typeof a.payload.slot === "string" ? a.payload.slot : null,
+      verifiedFields: a.verification?.checkedFields ?? [],
+      mismatchedFields: a.verification?.mismatchedFields ?? [],
+      createdAt: a.createdAt,
+    })),
+    timeline: await shipmentTimeline(env.DB, t, row.shipment_id),
+  };
+}

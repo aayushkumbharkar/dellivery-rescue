@@ -24,6 +24,8 @@
 import { LlmGateway } from "../../ai/gateway";
 import { MockProvider } from "../../ai/mock-provider";
 import type { LlmProvider } from "../../ai/provider";
+import { releaseTarget, SUPPRESSED_SQL, TAKEABLE_SQL, takeoverBlocker } from "../console/takeover-rules";
+import { sanitizeDetail } from "../db/timeline";
 import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
 import { normalizeReasonCode } from "../../domain/cases/reason";
 import { ConversationEngine, type EngineContext, type EngineState, type TurnResult } from "../../domain/conversation/engine";
@@ -1055,37 +1057,66 @@ async function recheckEligibility(env: AppEnv, deps: ServiceDeps, conv: Conversa
 export async function takeoverConversation(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string): Promise<boolean> {
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
-  const conv = await repo.get(tenantId, conversationId);
-  if (!conv) return false;
   const stub = actorFor(env, conversationId);
-  const { epoch } = await stub.takeover(operatorId); // atomically invalidates any in-flight agent turn
-  await stub.cancelTimer();
-  // D1 fence: bumping lease_fence (and version) and clearing the owner makes any in-flight
-  // turn or timer commit fail its fenced head, so it can never overwrite the takeover.
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE conversations SET state = 'human_takeover', takeover_operator_id = ?, takeover_epoch = ?, takeover_at = ?,
-         reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, version = version + 1, updated_at = ?,
-         lease_owner = NULL, lease_expires_at = NULL, lease_fence = lease_fence + 1
-       WHERE tenant_id = ? AND id = ?`,
-    ).bind(operatorId, epoch, now, now, tenantId, conversationId),
-    env.DB.prepare("UPDATE reminder_jobs SET status = 'cancelled', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled'").bind(now, tenantId, conversationId),
-    timelineStmt(env.DB, { tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, conversationId, eventType: "takeover_started", actor: "operator", detail: { operator_id: operatorId, epoch }, at: now }),
-  ]);
-  return true;
+  // Optimistic: retried only if a turn or timer moved the row between the read and the update.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const conv = await repo.get(tenantId, conversationId);
+    if (!conv || (await takeoverBlocker(env.DB, conv, operatorId))) return false;
+    if (conv.state === "human_takeover") return true; // already held by this operator
+    // Every statement of the batch (one transaction) carries the same condition; the head runs last.
+    const where = `tenant_id = ? AND id = ? AND version = ? AND ${TAKEABLE_SQL}`;
+    const at = [tenantId, conversationId, conv.version];
+    // The D1 head comes first: it decides which operator wins, and bumping lease_fence (and version) and
+    // clearing the owner makes any in-flight turn or timer commit fail its fenced head.
+    const res = await env.DB.batch([
+      env.DB.prepare(`UPDATE reminder_jobs SET status = 'cancelled', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled' AND EXISTS (SELECT 1 FROM conversations WHERE ${where})`).bind(now, tenantId, conversationId, ...at),
+      env.DB.prepare(
+        `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
+         SELECT ?, ?, ?, ?, 'takeover_started', 'operator', ?, ? WHERE EXISTS (SELECT 1 FROM conversations WHERE ${where})`,
+      ).bind(tenantId, conv.shipment_id, conv.case_id, conversationId, JSON.stringify(sanitizeDetail({ operator_id: operatorId, epoch: conv.takeover_epoch + 1 })), now, ...at),
+      env.DB.prepare(
+        `UPDATE conversations SET takeover_prior_state = state, state = 'human_takeover', takeover_operator_id = ?, takeover_epoch = takeover_epoch + 1, takeover_at = ?,
+           reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, version = version + 1, updated_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL, lease_fence = lease_fence + 1
+         WHERE ${where}`,
+      ).bind(operatorId, now, now, ...at),
+    ]);
+    if ((res[2]?.meta.changes ?? 0) === 0) continue;
+    await stub.takeover(operatorId); // invalidates any in-flight agent turn's reply
+    await stub.cancelTimer();
+    // A release that ran between the two writes must not leave the actor held.
+    const after = await repo.get(tenantId, conversationId);
+    if (after?.takeover_operator_id !== operatorId) await stub.release(operatorId);
+    return true;
+  }
+  return false;
 }
 
-/** Hands control back; automated replies resume. Reminders are NOT re-armed (one reminder policy, then Ops). */
+/**
+ * Hands control back. The agent resumes only if the conversation was live when taken over and nothing
+ * finished it since (opt-out, RTO, a booking, closed NDR). Reminders are NOT re-armed.
+ */
 export async function releaseConversation(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string): Promise<boolean> {
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
   const conv = await repo.get(tenantId, conversationId);
-  if (!conv || conv.state !== "human_takeover") return false;
-  const ok = await actorFor(env, conversationId).release(operatorId);
-  if (!ok) return false;
-  await env.DB.batch([
-    env.DB.prepare("UPDATE conversations SET state = 'awaiting_reply', takeover_operator_id = NULL, version = version + 1, updated_at = ? WHERE tenant_id = ? AND id = ? AND state = 'human_takeover'").bind(now, tenantId, conversationId),
-    timelineStmt(env.DB, { tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, conversationId, eventType: "takeover_released", actor: "operator", detail: { operator_id: operatorId }, at: now }),
+  if (!conv || conv.state !== "human_takeover" || conv.takeover_operator_id !== operatorId) return false;
+  const target = await releaseTarget(env.DB, conv);
+  const where = "tenant_id = ? AND id = ? AND version = ? AND state = 'human_takeover' AND takeover_operator_id = ?";
+  const at = [tenantId, conversationId, conv.version, operatorId];
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
+       SELECT ?, ?, ?, ?, 'takeover_released', 'operator', ?, ? WHERE EXISTS (SELECT 1 FROM conversations WHERE ${where})`,
+    ).bind(tenantId, conv.shipment_id, conv.case_id, conversationId, JSON.stringify(sanitizeDetail({ operator_id: operatorId })), now, ...at),
+    // Suppression is decided inside the update, so a STOP that has committed always wins.
+    env.DB.prepare(
+      `UPDATE conversations SET state = CASE WHEN ${SUPPRESSED_SQL} THEN 'opted_out' ELSE ? END, eligibility_code = COALESCE(?, eligibility_code),
+         takeover_operator_id = NULL, takeover_prior_state = NULL, version = version + 1, updated_at = ?
+       WHERE ${where}`,
+    ).bind(target.state, target.code, now, ...at),
   ]);
+  if ((res[1]?.meta.changes ?? 0) === 0) return false;
+  await actorFor(env, conversationId).release(operatorId);
   return true;
 }

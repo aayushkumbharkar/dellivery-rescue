@@ -1,0 +1,75 @@
+/** Ops console (Stage 6). Self-contained: the app shell only has to render <ConsoleApp />. */
+import { useEffect, useState, type FormEvent } from "react";
+import { api, ApiError, type Operator } from "./api";
+import { CaseDetail } from "./CaseDetail";
+import { MetricsPanel } from "./MetricsPanel";
+import { Queue } from "./Queue";
+import { errorText, Problem, row } from "./ui";
+
+export function ConsoleApp() {
+  const [operator, setOperator] = useState<Operator | null | undefined>(undefined);
+  const [tab, setTab] = useState<"queue" | "metrics">("queue");
+  const [caseId, setCaseId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api<{ operator: Operator }>("/me")
+      .then((r) => setOperator(r.operator))
+      .catch((e) => {
+        setOperator(null);
+        if (!(e instanceof ApiError && e.status === 401)) setError(errorText(e));
+      });
+  }, []);
+
+  const login = (ev: FormEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    const accessKey = String(new FormData(ev.currentTarget).get("accessKey") ?? "").trim();
+    api<{ operator: Operator }>("/login", { accessKey })
+      .then((r) => {
+        setOperator(r.operator);
+        setError(null);
+      })
+      .catch((e) => setError(errorText(e)));
+  };
+  const logout = () => {
+    void api("/logout", {}).finally(() => {
+      setOperator(null);
+      setCaseId(null);
+    });
+  };
+
+  return (
+    <main style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1100, margin: "1rem auto", padding: "0 1rem", lineHeight: 1.45 }}>
+      <h1>Ops console</h1>
+      <Problem text={error} />
+      {operator === undefined && <p>Loading…</p>}
+      {operator === null && (
+        <form onSubmit={login} style={row}>
+          <label>
+            Access key <input type="password" name="accessKey" required autoComplete="current-password" />
+          </label>
+          <button type="submit">Sign in</button>
+        </form>
+      )}
+      {operator && (
+        <>
+          <nav style={row}>
+            <button type="button" onClick={() => (setTab("queue"), setCaseId(null))}>
+              Queue
+            </button>
+            <button type="button" onClick={() => (setTab("metrics"), setCaseId(null))}>
+              Metrics
+            </button>
+            <span>
+              {operator.displayName} ({operator.role})
+            </span>
+            <button type="button" onClick={logout}>
+              Sign out
+            </button>
+          </nav>
+          {caseId ? <CaseDetail caseId={caseId} operator={operator} onBack={() => setCaseId(null)} /> : tab === "queue" ? <Queue onOpen={setCaseId} /> : <MetricsPanel />}
+        </>
+      )}
+    </main>
+  );
+}
