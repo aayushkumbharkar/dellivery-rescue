@@ -3,6 +3,7 @@
  * Ops console (Stage 6) are not built yet, and this page does not pretend otherwise.
  */
 import { useEffect, useState } from "react";
+import { ChatPage } from "./chat/ChatPage";
 
 interface Ready {
   ready: boolean;
@@ -12,6 +13,12 @@ interface Ready {
 }
 
 export function App() {
+  // Customer chat (signed link). Everything else is the status page.
+  const path = window.location.pathname;
+  return path === "/c" || path.startsWith("/c/") ? <ChatPage /> : <StatusPage />;
+}
+
+function StatusPage() {
   const [health, setHealth] = useState<string>("checking…");
   const [ready, setReady] = useState<Ready | null>(null);
 
