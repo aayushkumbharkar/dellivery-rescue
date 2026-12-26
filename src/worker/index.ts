@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { configProblems, evalApiEnabled, type AppEnv } from "./env";
 import { runScheduled } from "./jobs/scheduled";
 import type { ServiceDeps } from "./conversations/service";
+import { chatRoutes } from "./routes/chat";
 import { consoleRoutes } from "./routes/console";
 import { evalRoutes } from "./routes/eval";
 import { webhookRoutes } from "./routes/webhooks";
@@ -51,6 +52,7 @@ app.get("/api/ready", async (c) => {
   );
 });
 
+app.route("/api/chat", chatRoutes(deps));
 app.route("/api/eval", evalRoutes(deps));
 app.route("/api/webhooks", webhookRoutes());
 app.route("/api/console", consoleRoutes(deps));
