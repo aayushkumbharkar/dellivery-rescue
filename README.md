@@ -1,74 +1,126 @@
 # Dellivery Rescue
 
-AI-assisted resolution of failed deliveries (NDRs) for Dellivery:
-- TMS integration;
-- a multilingual (en / hi / hinglish / ta) recovery conversation;
-- verified write-back to the TMS;
-- an Ops console.
+AI-assisted resolution of failed deliveries (NDRs) for Dellivery: it reads NDRs from the TMS, agrees a fix with the customer in a multilingual chat (en / hi / hinglish / ta), writes the fix back to the TMS and verifies it, and hands everything else to an Ops console.
 
-**Status: Stage 1 (foundation) complete, awaiting review.** The following do not exist yet:
-- the live TMS adapter;
-- a real LLM provider;
-- the customer chat and the Ops console.
+It runs on Cloudflare Workers, D1 and Durable Objects, with a Hono API and a React SPA in TypeScript.
 
-The evaluator API routes are defined and validated, but they return `501 NOT_IMPLEMENTED`.
+## Status (2026-12-27)
 
-## Requirements
+| Stage | Scope | Status |
+|---|---|---|
+| 1 | Foundation: IST and policy rules, privacy pipeline, action ledger, evaluation harness | Implemented |
+| 2 | TMS adapter, rate budget, NDR polling and webhook ingestion | Implemented |
+| 3 | Case and conversation lifecycle, reminders, evaluator API | Implemented |
+| 4 | Conversation intelligence: Workers AI behind deterministic rules | Implemented; the real model is **off by default** |
+| 5 | Customer web chat over signed, expiring links | Implemented |
+| 6 | Ops console | Implemented |
+| 7 | Good-to-have and bonus work | **In progress, not complete** (see [Open work](#open-work)) |
+| 8 | Hardening and validation of a deployment | Not started |
 
-- Node ≥ 22 (developed on Node 26) and npm.
-- No Cloudflare account is needed for local work. Nothing is deployed.
+"Implemented" means built and covered by local tests. It has not been validated in production.
+
+## What works
+
+**Customer chat.** A web page opened through a signed, expiring link. It offers a structured address form and a stop button. Before any change is made, the customer gets one readback; only a bare "yes" executes it. Actions: new delivery attempt, address correction, switch to online payment, return to origin.
+
+**Ops console.** Operator login with roles; case queue and case view with masked customer data (revealing it needs a reason and is audited); takeover and release; operator messages; operator actions through the same verified write path; chat start and link creation; metrics.
+
+**TMS integration.**
+- Reads and writes over HTTP with a rate budget per API key, retries for reads only, and an idempotency key on every write.
+- The poller follows `next_page` until it is `null`. It saves its position in D1, so a scan resumes after a crash, a rate limit or an error. Page counts are never hardcoded; tests cover 2,000 NDRs over 40 pages.
+- Polling, webhooks and the evaluator API create cases through the same deduplicating path.
+- An address correction is written only after the TMS confirms that the pincode is serviceable.
+
+**Verified writes and recovery.** All writes go through one executor: claim in a ledger, fresh read, policy checks, write, then verification on another read. The customer hears "done" only after verification. After an uncertain result the TMS is read before any retry. A cron job completes or settles writes left behind by a crash. It never sends one over a later customer message, a takeover or an opt-out, and expired, refused or exhausted writes go to a person.
+
+**Contact preferences.** `STOP` and clearly directed requests ("stop messaging me", "leave me alone") are permanent opt-outs, stored before anything else happens and checked again immediately before every write. "Don't call me", "not until 5 pm", "not on WhatsApp" and "not so often" are kept as preferences, not opt-outs. See the [contact policy](docs/contact-policy.md).
+
+**Safety.**
+- The model proposes, code decides. The model sees only sanitized, tokenized text.
+- Never a Sunday or a date outside today to today + 3 (IST); no refund or discount promises.
+- Customer fields and messages are encrypted in D1; contact identity is an HMAC; logs carry no message text or personal data.
+
+## Real, mocked or not connected
+
+| Part | State |
+|---|---|
+| Language model | The default provider is a **deterministic mock** (`LLM_PROVIDER=mock`). A Workers AI provider exists and was evaluated in Stage 4, but it is not enabled |
+| TMS | The real HTTP client is written for the sandbox TMS. Automated tests use a fake TMS. Earlier stages ran against the live sandbox; the current version has not |
+| Webhooks | The receiving endpoint exists; **no webhook is registered** with the TMS |
+| WhatsApp / SMS | **Not integrated.** Openers and reminders are stored in the web chat; nothing is delivered to a phone, and links are shared by an operator |
+| Voice | **Interfaces only** (`src/voice`). There is no telephony, speech recognition or call, and nothing uses them yet |
+| Cost metrics | The console can show cost, but nothing records it yet |
+
+## Test evidence (2026-12-27, native Windows)
+
+| Check | Result |
+|---|---|
+| `npm test` | 1,778 passed, 0 failed |
+| Typecheck and production build (dry run) | Passed |
+| Held-out paraphrases, mock model | 4 of 8 correct, engine and API alike; 0 forbidden actions |
+| Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
+| Playwright and live sandbox tests | **Not run** on this version |
+
+Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).
+
+## Open work
+
+- **G1 (evaluation and cost), incomplete:** the 300 gold conversations must be rerun on this version, and cost per rescued shipment is not computed (G1.3).
+- **G2 (per-brand configuration), incomplete:** the configuration is validated data and falls back to a default, but the acceptance criteria are not signed off, and the `tone` setting has no effect yet.
+- **Pincode:** address writes are gated on serviceability; the on-demand check in the console is missing.
+- **Voice:** no provider is connected, and there is no simulation of a call.
+- **Native-language review:** Hindi, Hinglish and Tamil wording and rules have not been checked by native speakers.
+- **Rescued deliveries** cannot be counted until the TMS reports a delivered status.
 
 ## Setup
 
-```bash
-npm install                     # install scripts are allowed only for esbuild + workerd (package.json "allowScripts")
-npx playwright install chromium # only for the e2e test
-```
-
-**Local secrets.** Copy `.env.example` to `.dev.vars` and fill in real values. `.dev.vars` is gitignored and must never be committed or printed. Key values are base64 of 32 random bytes, for example:
+You need Node 22 or newer and npm. No Cloudflare account is needed for local work with the mock model.
 
 ```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+npm install
+npx playwright install chromium   # only for the e2e tests
+npm run env:init                  # creates missing local keys in .dev.vars; prints names only
+npm run env:check                 # validates .dev.vars by name
+npm run dev                       # builds the SPA, migrates the local D1, starts wrangler dev
 ```
 
-## Run
+`npm run dev:api:nosecrets` starts the Worker with the fake keys in `config/smoke.env` instead. Run `npm run build:web` and `npm run db:migrate:local` first.
+
+On Windows, start the tests from a path with an uppercase drive letter (`C:\...`). From `c:\...`, Vitest can fail to load the unit tests.
+
+### Configuration
+
+[`.env.example`](.env.example) lists the names with placeholders. Local values go in `.dev.vars` (gitignored); deployed secrets are set with `npx wrangler secret put <NAME>`. Never commit real values.
+
+| Name | Purpose |
+|---|---|
+| `DATA_ENCRYPTION_KEY`, `CREDENTIAL_ENCRYPTION_KEY`, `IDENTITY_HMAC_KEY`, `CHAT_LINK_SECRET` | Required secrets, each base64 of 32 random bytes |
+| `OPERATOR_SESSION_SECRET` | Same format; without it the console answers 503 |
+| `WEBHOOK_SECRET` | Same format; only for TMS webhooks |
+| `TMS_API_KEY`, `TMS_TENANT_ID` | TMS access for polling; set both or neither |
+| `EVAL_API_ENABLED`, `EVAL_TENANT_ID` | Evaluator API, off by default; its tenant must differ from `TMS_TENANT_ID` |
+| `LLM_PROVIDER`, `LLM_MODEL` | `mock` (default) or `cloudflare-workers-ai` |
+| `TMS_BASE_URL`, `TMS_RATE_LIMIT_PER_MINUTE` | TMS address and rate budget |
+
+`GET /api/health` shows that the Worker runs. `GET /api/ready` lists the **names** of missing or invalid settings.
+
+There are no default operator accounts. `npm run operator:provision` creates one in an existing tenant and prints its access key once; usage is at the top of [the script](scripts/provision-operator.mjs).
+
+## Commands
 
 | Command | What it does |
 |---|---|
-| `npm run dev` | Build the SPA, apply D1 migrations locally, then `wrangler dev` (reads `.dev.vars`) |
-| `npm run dev:api:nosecrets` | `wrangler dev --env-file .env.example`: placeholder config only, never touches `.dev.vars` |
-| `npm run dev:web` | Vite dev server on :5173, proxying `/api` to :8787 |
-| `npm run db:migrate:local` | Apply `migrations/` to the local D1 database |
-| `npm run build` | Typecheck (4 tsconfigs) + SPA build + Worker dry-run bundle (`dist/`) |
+| `npm test` | Unit tests (Node) and Worker tests (workerd with local D1) |
+| `npm run typecheck` / `npm run build` | Typecheck / typecheck, SPA build and Worker dry run |
+| `npm run eval:gold` | Gold evaluation, synthetic fixtures and held-out phrases. The gold part is skipped without `data/raw/pilot_pack/` (customer data, never committed) |
+| `npm run test:e2e` | Playwright against a local Worker |
+| `npm run test:live` | Opt-in tests against the live sandbox; needs a sandbox key |
 
-Endpoints: `GET /api/health`, `GET /api/ready`. `ready` returns 503 and lists the **names** of missing or invalid secrets. The evaluator routes `POST /api/eval/conversations` and `POST /api/eval/conversations/{id}/messages` exist only when `EVAL_API_ENABLED=true`.
+## Documentation
 
-## Test
-
-| Command | Suite |
-|---|---|
-| `npm test` | unit (Node) + workers (workerd + local D1) |
-| `npm run test:unit` / `npm run test:workers` | One suite |
-| `npm run eval:gold` | Gold eval (300 pilot conversations × 3 pinned clocks, **local data only**), synthetic fixtures, held-out paraphrases, timing. Reports go to `eval-output/` (gitignored, aggregate, no PII) |
-| `npm run test:e2e` | Playwright against `wrangler dev` with `.env.example` |
-
-The gold eval needs the pilot pack in `data/raw/pilot_pack/` (gitignored). Without it, that suite is skipped and the synthetic fixtures still run.
-
-## Layout
-
-```
-src/shared/contracts   zod contracts: TMS wire (observed fields only), domain, eval API, brand config
-src/domain             pure logic: time (IST), policy, privacy, ledger + executor, conversation engine, scheduler, rate limit, logging
-src/ai                 LlmProvider interface, privacy-enforcing gateway, deterministic mock
-src/tms                TmsPort interface (HTTP adapter arrives in Stage 2)
-src/voice              telephony / ASR / TTS interfaces (bonus; simulation-labelled)
-src/worker             Hono app, routes, Durable Objects (TmsKeyGate, ConversationActor)
-src/web                React status page
-migrations             D1 schema
-eval                   gold loader / interpretation / runner / scoring
-test                   unit, workers, eval, e2e, support (FakeTms, sentinel PII)
-data/fixtures          synthetic, committable fixtures
-docs                   source docs (originals untouched) + stage reports and decisions
-```
-
-Start with `docs/stage-1-decisions.md` and `docs/architecture-stage-1.md`.
+- Architecture: [module map and data model](docs/architecture-stage-1.md), [overview](docs/architecture.md)
+- Policy: [contact policy](docs/contact-policy.md), [acceptance criteria](docs/acceptance-criteria.md)
+- Evaluation: [evaluation plan](docs/evaluation-plan.md), [evidence matrix as of Stage 3](docs/competition-evaluation-matrix.md)
+- TMS: [adapter](docs/tms-adapter.md), [NDR polling](docs/ndr-polling.md), [operations runbook](docs/tms-operations-runbook.md)
+- Decisions by stage: [1](docs/stage-1-decisions.md), [2](docs/stage-2-decisions.md), [3](docs/stage-3-decisions.md), [4](docs/stage-4-decisions.md), [5](docs/stage-5-decisions.md), [6](docs/stage-6-decisions.md)
+- [Roadmap](docs/implementation-roadmap.md)
