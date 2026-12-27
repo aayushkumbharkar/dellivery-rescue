@@ -93,7 +93,8 @@ Errors are `{"error": {"code", "message"}}`: 400 invalid body, 401 key refused b
 | Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
 | Live site, real browser | Passed: home page, console login, filters, metrics, case view, takeover and release, chat to a verified (simulated) booking |
 | Evaluator API, live | Refusals only (missing key, rejected key, unknown conversation). A full conversation with a valid TMS key is **not tested** live |
-| Playwright suite and live sandbox tests | **Not run** on this version |
+| Playwright suite | 2 passed, 2 failed in setup (`npx` cannot be started on Windows), 28 not run |
+| Live sandbox tests | **Not run** on this version |
 
 Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).
 
@@ -105,6 +106,17 @@ Results of earlier versions, including gold runs and the Workers AI evaluation, 
 - **Voice:** no provider is connected, and there is no simulation of a call.
 - **Native-language review:** Hindi, Hinglish and Tamil wording and rules have not been checked by native speakers.
 - **Rescued deliveries** cannot be counted until the TMS reports a delivered status.
+
+## AI usage log
+
+| Area | How AI was used | How it was reviewed |
+|---|---|---|
+| Implementation | Claude Code (Anthropic) wrote and changed code, tests and documents, including the opt-out and recovery fixes, the public demo and the console styling | Automated tests, typecheck and build |
+| Policy | Claude Code raised conflicts between rules and labels | The owner decided the opt-out policy and approved the one label change |
+| Release | Claude Code deployed, ran live browser checks and scanned the repository for secrets | Results, failures and gaps are listed under Test evidence |
+| In the product | The deployed chat uses a deterministic mock, not a live AI model | Held-out phrases: 4 of 8 correct |
+
+System design: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Setup
 
