@@ -8,6 +8,8 @@ const POLL_MS = 10_000;
 
 const field = (f: FormData, name: string) => String(f.get(name) ?? "").trim();
 
+const FREQUENCY = { unclear: "wants fewer messages", daily: "at most one message a day", weekly: "at most one message a week", important_only: "only important messages" } as const;
+
 export function CaseDetail({ caseId, operator, onBack }: { caseId: string; operator: Operator; onBack: () => void }) {
   const [view, setView] = useState<CaseView | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -65,8 +67,10 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
 
   const act = (action: Record<string, unknown>) =>
     run(async () => {
-      const r = await once(JSON.stringify(action), (requestId) => api<{ outcome: string; code: string | null }>(`/cases/${caseId}/actions`, { requestId, action }));
-      return r.outcome === "verified" ? "Verified on the TMS." : `Not done: ${r.outcome}${r.code ? ` (${r.code})` : ""}. Do not tell the customer it is done.`;
+      const r = await once(JSON.stringify(action), (requestId) => api<{ outcome: string; code: string | null; unresolved: boolean }>(`/cases/${caseId}/actions`, { requestId, action }));
+      if (r.outcome === "verified") return "Verified on the TMS.";
+      if (r.unresolved) return `Not confirmed yet${r.code ? ` (${r.code})` : ""}: it may still go through. It is checked again automatically; do not tell the customer it is done or that it failed.`;
+      return `Not done: ${r.outcome}${r.code ? ` (${r.code})` : ""}. Do not tell the customer it is done.`;
     });
 
   if (!view) {
@@ -107,7 +111,11 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
         </p>
         <p>
           Shipment: {shipment.status} · {shipment.paymentMode ?? "—"} · next attempt {shipment.nextAttempt ? `${shipment.nextAttempt.date} ${shipment.nextAttempt.slot}` : "none"}
-          {shipment.optedOut ? " · opted out" : ""} · last read {when(shipment.lastReadAt)}
+          {shipment.optedOut ? (shipment.optOutScope === "shipment" ? " · opted out (this shipment only)" : " · opted out") : ""}
+          {shipment.contact.noCalls ? ` · no phone calls${shipment.contact.noCallsUntil ? ` before ${when(shipment.contact.noCallsUntil)}` : ""}` : ""}
+          {shipment.contact.held ? ` · no messages ${shipment.contact.holdUntil ? `before ${when(shipment.contact.holdUntil)}` : "until the customer says when"}` : ""}
+          {shipment.contact.noChannels.length > 0 ? ` · not by ${shipment.contact.noChannels.join(", ")}` : ""}
+          {shipment.contact.frequency ? ` · ${FREQUENCY[shipment.contact.frequency]}` : ""} · last read {when(shipment.lastReadAt)}
         </p>
         <p>
           Customer{customer.masked ? " (masked)" : " (revealed; this access is audited)"}: {customer.name ?? "—"} · {customer.phone ?? "—"} ·{" "}

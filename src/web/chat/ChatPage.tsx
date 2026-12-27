@@ -27,6 +27,7 @@ function errorText(t: ChatStrings, code: string): string {
   if (code === "LINK_EXPIRED") return t.errors.linkExpired;
   if (code === "LINK_INVALID" || code === "CONVERSATION_NOT_FOUND") return t.errors.linkInvalid;
   if (code === "CONVERSATION_BUSY") return t.errors.busy;
+  if (code === "OPT_OUT_SAVED") return t.errors.optOutSaved;
   if (code === "TURN_SUPERSEDED") return t.errors.resend;
   return t.errors.generic;
 }

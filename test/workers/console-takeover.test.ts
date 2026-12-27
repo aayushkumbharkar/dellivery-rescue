@@ -72,7 +72,7 @@ describe("takeover and release guards", () => {
     const r = await consoleRig();
     const c = await r.opened();
     await take(r, c.id);
-    expect((await r.say(c.id, "STOP")).body.messages).toEqual([]);
+    expect((await r.say(c.id, "STOP")).body.messages.map((m) => m.text)).toEqual([expect.stringMatching(/unsubscribed/i)]);
     const s = await send(r, c.id, "Are you sure?");
     expect([s.status, s.body.error.code]).toEqual([409, "OPTED_OUT"]);
     expect((await release(r, c.id)).status).toBe(200);

@@ -2,7 +2,7 @@
  * Minimal deterministic conversation engine (Stage 1 baseline).
  *
  *   inbound text
- *     -> deterministic overrides (standalone STOP, NL opt-out, pending yes/no)
+ *     -> deterministic overrides (standalone STOP, NL opt-out, contact preference, pending yes/no)
  *     -> local privacy extraction (D-1)  -> sanitized text
  *     -> LlmGateway (mock in Stage 1)    -> RecoveryProposal (intent; day/slot only as a fallback)
  *     -> deterministic checks on that intent (intent.ts): discount/refund demands, abuse vs opt-out, handoff
@@ -34,7 +34,8 @@ import type { TmsPort } from "../../tms/port";
 import type { ActionExecutor, ExecuteResult } from "../ledger/executor";
 import { resolveOptOutScope, type SuppressionStore } from "../optout/scope";
 import { planReattemptDate } from "../policy/reattempt";
-import { detectNaturalLanguageOptOut, isStandaloneStop } from "../policy/stop";
+import { readContactPreferences, type AskedWish, type ContactPreference } from "../policy/contact-preference";
+import { isOptOutMessage, isStandaloneStop, stopIsUnclear } from "../policy/stop";
 import { extractSensitive, type CapturableField } from "../privacy/extract";
 import type { Clock } from "../time/ist";
 import { readConcession } from "./concession";
@@ -72,6 +73,8 @@ export interface EngineContext {
   customer: ProtectedCustomer;
   contactHmac: string;
   preferredLanguage: Language | null;
+  /** When this turn began; see NewAction.requestedAt. */
+  requestedAt?: number;
 }
 
 export interface EngineDeps {
@@ -97,6 +100,8 @@ export interface EngineState {
   draftAddress: { line1: string | null; landmark: string | null; pincode: string | null };
   partialReattempt: { dayRef: DayRef | null; slot: Slot | null } | null;
   invalidFieldAttempts: number;
+  /** What our last reply asked about a contact preference; its answer may be a bare "5 pm". Absent: nothing. */
+  asked?: AskedWish | null;
   /** Outcome the conversation is heading to (for eval scoring); never shown to customers. */
   category: OutcomeCategory;
 }
@@ -189,12 +194,13 @@ export class ConversationEngine {
     return decided.trace ? { ...r, trace: { ...r.trace, decision: decided.trace } } : r;
   }
 
-  private async handleTurn(ctx: EngineContext, prev: EngineState, text: string, decided: { trace?: IntentTrace }): Promise<TurnResult> {
+  private async handleTurn(ctx: EngineContext, prev: EngineState, text: string, decided: { trace?: IntentTrace }, isRest = false): Promise<TurnResult> {
     const state: EngineState = structuredClone(prev);
     // A reply to a field question (an address line, a PIN) is data, not a language signal.
     const detected = state.awaitingField === null ? detectLanguage(text) : null;
     if (detected && this.deps.config.supportedLanguages.includes(detected)) state.language = detected;
     const lang = state.language;
+    if (!isRest) state.asked = null;
     const reply = (msgs: string[], t: TurnTrace): TurnResult => ({ state, messages: msgs, trace: t });
 
     // Suppression and terminal states: no outbound messages beyond what the state allows.
@@ -204,6 +210,28 @@ export class ConversationEngine {
       return reply([], trace(null, "opt_out"));
     }
     if (state.status === "human_takeover") return reply([], trace(null, state.category));
+    // Decided on the whole message only: what is left beside a preference ("Stop, don't call me") is no command.
+    const optOut = !isRest && isOptOutMessage(text, { addressField: state.awaitingField !== null });
+    // No-call and not-until-later wishes are acknowledged; the rest of the message is a turn of its own.
+    // (The caller stores the preferences.)
+    const wishes = optOut || isRest ? null : readContactPreferences(text, this.deps.clock.now(), { addressField: state.awaitingField !== null, asked: prev.asked ?? null });
+    /** The pending readback once more, so that the next "ok" answers it and not what we say now. */
+    const again = state.status === "awaiting_confirmation" && state.pending ? [readbackText(lang, state.pending)] : [];
+    if (wishes) {
+      const acks = wishes.preferences.map((p) => acknowledged(lang, p));
+      // A "yes" beside a wish is not a bare confirmation: the readback is asked again. A "no" is a real
+      // answer and cancels it.
+      if (wishes.rest === null || confirmationOf(wishes.rest) === "yes") {
+        // With a readback after it, "tomorrow evening" is about the delivery, not about our question.
+        const question = wishes.preferences.findLast((p) => p.kind === "frequency" ? p.code === "unclear" : p.kind === "hold" && p.until === null);
+        if (question && again.length === 0) state.asked = question.kind === "hold" ? "hold_end" : "frequency";
+        return reply([...acks, ...again], trace(null, state.category));
+      }
+      const r = await this.handleTurn(ctx, state, wishes.rest, decided, true);
+      return { ...r, messages: [...acks, ...r.messages] };
+    }
+    // Perhaps a wish to stop, perhaps a place: asked, and nothing else changes (owner decision 4).
+    if (!optOut && stopIsUnclear(text, { addressField: state.awaitingField !== null })) return reply([T.stopUnclear(lang), ...again], trace(null, "clarify"));
     if (TERMINAL.has(state.status)) {
       // A repeated/duplicate "yes" after completion is acknowledged silently: never a second write.
       if (confirmationOf(text) !== null) return reply([], trace(null, state.category));
@@ -211,7 +239,7 @@ export class ConversationEngine {
     }
 
     // 1. Opt-out (deterministic, before anything else; D-2).
-    if (isStandaloneStop(text) || detectNaturalLanguageOptOut(text)) {
+    if (optOut) {
       return this.optOut(ctx, state, isStandaloneStop(text) ? "opt_out_command" : "opt_out_natural_language");
     }
 
@@ -463,6 +491,7 @@ export class ConversationEngine {
       actionType: p.actionType,
       payload: p.payload,
       createdBy: "agent",
+      ...(ctx.requestedAt === undefined ? {} : { requestedAt: ctx.requestedAt }),
     });
     const t: TurnTrace = { intent: "confirm_yes", category: p.category, execution: r, llm: "not_called" };
     state.pending = null;
@@ -509,6 +538,33 @@ export class ConversationEngine {
     });
     // Confirm exactly once, whatever the TMS outcome: local suppression already holds.
     return { state, messages: [T.optOutConfirmed(state.language)], trace: { intent, category: "opt_out", execution: r, llm: "not_called" } };
+  }
+}
+
+function acknowledged(lang: Language, p: ContactPreference): string {
+  switch (p.kind) {
+    case "no_call":
+      return T.noCallNoted(lang, p.until);
+    case "hold":
+      return T.holdNoted(lang, p.until);
+    case "no_channel":
+      return T.noChannelNoted(lang, p.code);
+    case "frequency":
+      return T.frequencyNoted(lang, p.code);
+  }
+}
+
+function readbackText(lang: Language, p: PendingAction): string {
+  const v = p.payload as Record<string, string>;
+  switch (p.actionType) {
+    case "reattempt":
+      return T.readbackReattempt(lang, v.date!, v.slot as Slot);
+    case "address_update":
+      return T.readbackAddress(lang, { line1: v.line1!, landmark: v.landmark!, city: v.city!, pincode: v.pincode! });
+    case "payment_mode":
+      return T.readbackPrepaid(lang);
+    default:
+      return T.readbackRto(lang);
   }
 }
 

@@ -21,8 +21,6 @@ export type Initiator = "agent" | "operator" | "system";
 
 export interface GuardInput {
   actionType: ActionType;
-  /** Who asked for the action. Opt-out blocks new customer/agent/system recovery writes, not operators. */
-  initiator?: Initiator;
   snapshot: ShipmentSnapshot;
   local: LocalShipmentState;
   now: number;
@@ -48,7 +46,7 @@ const deny = (code: GuardCode, disposition: "deny" | "needs_human_review" | "ret
   disposition,
 });
 
-export function evaluateWriteGuards({ actionType, snapshot, local, now, initiator = "agent" }: GuardInput): GuardResult {
+export function evaluateWriteGuards({ actionType, snapshot, local, now }: GuardInput): GuardResult {
   if (now - snapshot.readAt > SNAPSHOT_MAX_AGE_MS) return deny("SNAPSHOT_STALE", "deny");
 
   // Recording an opt-out is always permitted (even after RTO) and never queued behind another action.
@@ -60,9 +58,8 @@ export function evaluateWriteGuards({ actionType, snapshot, local, now, initiato
   // RTO is terminal for every other shipment mutation (the TMS itself allows reattempt after RTO).
   if (local.verifiedRto || snapshot.status === "RTO_CONFIRMED") return deny("RTO_TERMINAL", "deny");
 
-  // Opt-out suppresses NEW customer-facing recovery actions. It is not a cancellation:
-  // operator actions, status sync and completion of running actions are unaffected.
-  if ((snapshot.optedOut || local.verifiedOptOut) && initiator !== "operator") return deny("OPTED_OUT", "deny");
+  // An opt-out stops every recovery write, whoever asks (owner policy 1).
+  if (snapshot.optedOut || local.verifiedOptOut) return deny("OPTED_OUT", "deny");
   if (local.inFlightActionId) return deny("ACTION_IN_FLIGHT", "retry_later");
 
   if (actionType === "reattempt") {

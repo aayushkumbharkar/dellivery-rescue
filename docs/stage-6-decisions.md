@@ -44,10 +44,10 @@
 - An unresolved write (`needs_human_review`) sets the case to `needs_ops_review`.
 - The TMS's own opt-out flag, read just before the write, also refuses a recovery write.
 - An opt-out is recorded locally even with no usable TMS credential (`503 OPT_OUT_LOCAL_ONLY`).
-- **[ASSUMPTION], conflicts with Stage 2 P1:** the console refuses recovery writes after an opt-out (CLAUDE.md invariant 3), although the ledger and guards still permit operator writes. Needs an owner decision.
+- The console refuses recovery writes after an opt-out. Since the owner's policy 1 (2026-12-27) the executor, the guards and D1 refuse them too.
 - RTO needs `confirm: true`. TMS `note` / `reason` are fixed strings, never operator free text.
 - Each request id executes once. A repeat by the same operator with the same content returns the stored outcome (actions: from a `console.action_completed` audit row, without the payment link; messages: the stored message id). Different content, another operator, or a request with no recorded completion (still running, or failed part-way) gets `409 DUPLICATE_REQUEST`; check the case before sending it again with a new id. The UI keeps one id per submission until it gets an answer below 500.
-- An opt-out that would be contact-scoped but has no phone identity is refused with `422 NO_CONTACT_IDENTITY` before any write.
+- An opt-out without a phone identity is stored for the shipment only (owner decision of 2026-12-27; it was refused with `422 NO_CONTACT_IDENTITY` before). An opt-out that cannot be stored gets `503 OPT_OUT_NOT_RECORDED` and nothing is written.
 - A verified operator address update also rewrites the local encrypted address. **Limitation:** an agent-verified address update does not yet.
 
 ## Metrics (M5.5)
@@ -71,9 +71,9 @@ Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the I
 - Metrics load the whole cohort into the Worker; the Free CPU limit at pilot volume is unmeasured.
 - All chats of a tenant share its TMS key: 20 requests a minute, 5 to 7 per customer turn. Beyond about 3 customer turns a minute a turn waits a few seconds and is then refused: nothing is recorded and the customer sends it again.
 - When the cron recovers an interrupted write it records the outcome on the timeline (`stage: recovery`) and updates the shipment and case. The intermediate ledger states (pending, in flight, unknown) are shown in the action ledger, not on the timeline.
-- Recovery never re-sends a write after an RTO (`failed`, `RTO_TERMINAL`), and a recovered booking never overwrites a verified RTO in our copy. After an opt-out it may still complete a write that was already running, as Stage 2 P1 allows. **Needs an owner decision:** the live agent turn and the console both refuse in that case.
-- Recovery handles at most 4 actions per cron run (every 5 minutes) to stay within the D1 query limit. One that throws is logged and does not stop the others. If the timeline / case update itself fails after the ledger row is final, it is not retried.
+- Recovery never re-sends a write after an RTO (`failed`, `RTO_TERMINAL`), and a recovered booking never overwrites a verified RTO in our copy. After an opt-out it only settles what the TMS had already received (`docs/contact-policy.md`).
+- Recovery handles one action per cron run (every 5 minutes) to stay within the D1 query limit. One that throws is logged, goes to the back of the queue and, after an hour, sends its case to Ops. If the timeline / case update itself fails after the ledger row is final, a later run records it once (`docs/contact-policy.md`).
 - An action of another tenant is recovered with that tenant's own credential, never the deployment key; with no usable credential it goes to `needs_human_review` without a TMS call.
-- A natural-language opt-out during a takeover uses the agent's own lexicon, so "don't call me before 5 pm" also counts as an opt-out. **Needs an owner decision** if that is too broad.
+- Call-only and time-bound wishes are not an opt-out, during a takeover or otherwise (owner policy 2). Operator messages wait for the end of a hold (`409 CONTACT_HOLD`) or until the customer takes it back. The case view shows both.
 - The agent re-checks takeover (in D1, then with the actor) and opt-out immediately before each write.
 - A takeover during a turn whose TMS write already landed leaves the ledger verified but that turn uncommitted (Stage 3 behaviour, unchanged).

@@ -9,7 +9,8 @@ The LLM proposes language and a non-sensitive intent. Deterministic code decides
 ```
 customer text
   │
-  ├─ standalone STOP / NL opt-out ──► local suppression (D1 customer_opt_outs) ──► TMS opt-out via executor
+  ├─ standalone STOP / NL opt-out ──► local suppression (D1 customer_opt_outs, before the turn lease) ──► TMS opt-out via executor
+  ├─ call-only / time-bound wish ──► contact_preferences (no_call | hold); the rest of the message is a normal turn
   │
   ├─ privacy/extract (deterministic) ──► vault {token → value}   (never leaves the Worker)
   │        │
@@ -75,6 +76,7 @@ verified → "Done…" | otherwise an honest "couldn't confirm yet" + hand-off
 | Ledger | `shipment_actions` |
 | Record | `shipment_timeline`, `audit_events` |
 | Suppression | `customer_opt_outs` |
+| Contact preferences (no calls, hold until) | `contact_preferences` (migration 0006, `docs/contact-policy.md`) |
 | Operations | `reminder_jobs`, `polling_checkpoints`, `cost_events` |
 
 **Constraint highlights.**
@@ -82,7 +84,8 @@ verified → "Done…" | otherwise an honest "couldn't confirm yet" + hand-off
 - `UNIQUE(tenant_id, awb)`; `UNIQUE(tenant_id, ndr_id)` deduplicates NDR events.
 - Idempotency: `UNIQUE(tenant_id, idempotency_key)` plus an immutability trigger on key and hash.
 - Partial uniques: one active reattempt per shipment, and one unresolved action per shipment (opt-out excepted).
-- Triggers stop any write after RTO or opt-out, and make final statuses final.
+- Triggers stop any write after RTO or opt-out (operators included since migration 0006), and make final statuses final.
+- `ActionExecutor` asks `ActionLedger.optedOut` immediately before every TMS write, retries and cron recovery included.
 - Timeline and audit tables are append-only.
 - Sensitive columns accept only `v1.` ciphertext; identity columns are 64-hex HMACs.
 - Shipment-scoped opt-out is allowed only for evaluator tenants.

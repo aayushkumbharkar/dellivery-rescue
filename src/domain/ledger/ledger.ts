@@ -32,13 +32,15 @@ export interface NewAction {
   payload: Record<string, unknown>;
   leaseUntil: number;
   now: number;
+  /** When the turn or request behind it began. What the customer wrote later may change their mind. Default: `now`. */
+  requestedAt?: number;
 }
 
 /** Sanitized transport metadata for one HTTP attempt. Never bodies or values. */
 export interface AttemptMeta {
   n: number;
   at: number;
-  outcome: "ok" | "rejected" | "rate_limited" | "uncertain";
+  outcome: "ok" | "not_sent" | "rejected" | "rate_limited" | "uncertain";
   status?: number | null;
   code?: string | null;
   latencyMs?: number | null;
@@ -58,6 +60,7 @@ export interface VerificationEvidence {
 export interface ActionRecord extends ShipmentAction {
   payload: Record<string, unknown>;
   createdAt: number;
+  requestedAt: number;
   updatedAt: number;
   leaseUntil: number | null;
   consumedAt: number | null;
@@ -68,7 +71,12 @@ export interface ActionRecord extends ShipmentAction {
 
 export type ActionPatch = Partial<
   Pick<ActionRecord, "status" | "attempts" | "lastErrorCode" | "leaseUntil" | "verification" | "reviewReason">
-> & { appendAttempt?: AttemptMeta; now: number };
+> & {
+  appendAttempt?: AttemptMeta;
+  /** Fence: the lease the caller holds. If the row carries another one, someone took it over: CLAIM_LOST, nothing changes. */
+  heldUntil?: number | null;
+  now: number;
+};
 
 export const ACTIVE_REATTEMPT_STATUSES: readonly ActionStatus[] = ["pending", "in_flight", "unknown", "verified", "needs_human_review"];
 export const IN_FLIGHT_STATUSES: readonly ActionStatus[] = ["pending", "in_flight", "unknown"];
@@ -81,6 +89,7 @@ export type LedgerConstraintCode =
   | "RTO_TERMINAL"
   | "OPTED_OUT"
   | "DUPLICATE_VERSION"
+  | "CLAIM_LOST"
   | "ACTION_STATUS_FINAL";
 
 export class LedgerConstraintError extends Error {
@@ -92,6 +101,8 @@ export class LedgerConstraintError extends Error {
 export interface ActionLedger {
   /** Local state for guards; `excludeActionId` omits the caller's own claim. */
   localState(tenantId: string, shipmentId: string, excludeActionId?: string): Promise<LocalShipmentState>;
+  /** Any opt-out that covers this shipment: contact, shipment, the TMS flag we last read, or a verified opt-out. */
+  optedOut(tenantId: string, shipmentId: string): Promise<boolean>;
   nextVersion(tenantId: string, shipmentId: string, actionType: ActionType): Promise<number>;
   /** Throws IdempotencyConflictError if the key is bound to a different hash. */
   assertBinding(tenantId: string, key: string, payloadHash: string): Promise<void>;
@@ -99,6 +110,8 @@ export interface ActionLedger {
   create(a: NewAction): Promise<ActionRecord>;
   update(id: string, patch: ActionPatch): Promise<ActionRecord>;
   get(id: string): Promise<ActionRecord | null>;
+  /** Recovery actions a person has to settle, untouched since `before`. */
+  reviewed(tenantId: string, shipmentId: string, before: number): Promise<ActionRecord[]>;
   /** Unresolved actions whose claim lease expired (worker died mid-flight). */
   findStale(now: number, limit: number): Promise<ActionRecord[]>;
   /**
@@ -115,6 +128,8 @@ export class InMemoryActionLedger implements ActionLedger {
   private readonly rows = new Map<string, ActionRecord>();
   private readonly keys = new Map<string, string>(); // tenant|key -> hash
   private seq = 0;
+
+  constructor(private readonly suppressed: (tenantId: string, shipmentId: string) => boolean = () => false) {}
 
   /** Synchronous snapshot for tests. */
   peek(id: string): ActionRecord | undefined {
@@ -144,6 +159,10 @@ export class InMemoryActionLedger implements ActionLedger {
     return this.stateSync(tenantId, shipmentId, excludeActionId);
   }
 
+  async optedOut(tenantId: string, shipmentId: string): Promise<boolean> {
+    return this.suppressed(tenantId, shipmentId) || this.stateSync(tenantId, shipmentId).verifiedOptOut;
+  }
+
   async nextVersion(tenantId: string, shipmentId: string, actionType: ActionType): Promise<number> {
     return Math.max(0, ...this.forShipment(tenantId, shipmentId).filter((r) => r.actionType === actionType).map((r) => r.actionVersion)) + 1;
   }
@@ -160,7 +179,7 @@ export class InMemoryActionLedger implements ActionLedger {
     const rows = this.forShipment(a.tenantId, a.shipmentId);
     const st = this.stateSync(a.tenantId, a.shipmentId);
     if (a.actionType !== "opt_out" && st.verifiedRto) throw new LedgerConstraintError("RTO_TERMINAL");
-    if (a.actionType !== "opt_out" && a.createdBy !== "operator" && st.verifiedOptOut) throw new LedgerConstraintError("OPTED_OUT");
+    if (a.actionType !== "opt_out" && st.verifiedOptOut) throw new LedgerConstraintError("OPTED_OUT");
     if (bound !== undefined) throw new LedgerConstraintError("DUPLICATE_VERSION"); // same key = same logical action already claimed
     if (rows.some((r) => r.actionType === a.actionType && r.actionVersion === a.actionVersion)) throw new LedgerConstraintError("DUPLICATE_VERSION");
     if (a.actionType === "opt_out" && rows.some((r) => r.actionType === "opt_out" && ACTIVE_REATTEMPT_STATUSES.includes(r.status))) {
@@ -185,6 +204,7 @@ export class InMemoryActionLedger implements ActionLedger {
       createdBy: a.createdBy,
       payload: structuredClone(a.payload),
       createdAt: a.now,
+      requestedAt: a.requestedAt ?? a.now,
       updatedAt: a.now,
       leaseUntil: a.leaseUntil,
       consumedAt: null,
@@ -200,8 +220,9 @@ export class InMemoryActionLedger implements ActionLedger {
   async update(id: string, patch: ActionPatch): Promise<ActionRecord> {
     const row = this.rows.get(id);
     if (!row) throw new Error("unknown action");
+    if (patch.heldUntil !== undefined && patch.heldUntil !== row.leaseUntil) throw new LedgerConstraintError("CLAIM_LOST");
     if (patch.status && patch.status !== row.status && FINAL_STATUSES.includes(row.status)) throw new LedgerConstraintError("ACTION_STATUS_FINAL");
-    const { appendAttempt, now, ...rest } = patch;
+    const { appendAttempt, now, heldUntil: _held, ...rest } = patch;
     Object.assign(row, rest, { updatedAt: now });
     if (appendAttempt) row.attemptsMeta.push(appendAttempt);
     return structuredClone(row);
@@ -209,6 +230,12 @@ export class InMemoryActionLedger implements ActionLedger {
 
   async get(id: string): Promise<ActionRecord | null> {
     return this.peek(id) ?? null;
+  }
+
+  async reviewed(tenantId: string, shipmentId: string, before: number): Promise<ActionRecord[]> {
+    return this.forShipment(tenantId, shipmentId)
+      .filter((r) => r.status === "needs_human_review" && r.consumedAt === null && r.actionType !== "opt_out" && r.updatedAt < before)
+      .map((r) => structuredClone(r));
   }
 
   async findStale(now: number, limit: number): Promise<ActionRecord[]> {

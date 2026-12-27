@@ -28,6 +28,13 @@ The owner made decisions D-1 to D-4 at the start of Stage 1. This file records t
   - The alternative, a confirm-first question, would add a turn the gold case ("stop bhejna band karo" is 1 turn) does not have.
 - After an opt-out the agent sends **nothing**, including to a later customer message. **[ASSUMPTION]** Re-subscription is out of scope until an owner-defined flow exists.
 
+**Addendum, 2026-12-27 (owner decisions; they win over the text above).** Details: `contact-policy.md`.
+- A separate STOP at the end of a message, with or without punctuation, is a global opt-out too. `isStandaloneStop` is unchanged and stays the gold command.
+- "Stop, don't call me" is a call preference, not an opt-out; a refusal of both calls and messages is a global opt-out.
+- A production opt-out without a known phone is stored at tenant + shipment scope. Migration `0006` replaces the evaluator-only trigger: D1 now refuses a production row with shipment scope only if it carries a contact. Evaluator isolation is unchanged.
+- Exactly one confirmation follows a stored opt-out, also during a TMS outage or a takeover, and in a closed or finished chat, where nothing else happens (no TMS call either). If it cannot be stored, nothing is confirmed.
+- A time-bound hold ends at its time or by an explicit change, not because the customer writes again.
+
 ## D-3 Hosting
 
 - **Stack.** Cloudflare Workers (Hono 5) + D1 (authoritative) + SQLite-backed Durable Objects + Cron, a React 19 + Vite 8 SPA served as Worker static assets, Vitest 4 with `@cloudflare/vitest-plugin`, and Playwright.

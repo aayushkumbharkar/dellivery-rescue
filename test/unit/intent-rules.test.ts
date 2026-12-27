@@ -175,7 +175,7 @@ describe("engine: abuse is not an opt-out, and an opt-out is not abuse", () => {
       expect((await rig().say(t, { intent: "opt_out_natural_language" })).trace.category, t).not.toBe("close_politely");
   });
 
-  it.each(["Useless app, deliver it tomorrow evening", "bekaar service hai, kal shaam bhej do", "The useless charger is not mine, take it back", "Idiots, leave me alone", "Useless people, remove my number", "Bloody spammers, take me off your list", "bekaar log, dobara mat bhejna kuch"])(
+  it.each(["Useless app, deliver it tomorrow evening", "bekaar service hai, kal shaam bhej do", "The useless charger is not mine, take it back", "bekaar log, dobara mat bhejna kuch"])(
     "a rude message that asks for something keeps the chat open: %s",
     async (t) => {
       const { tms, say } = rig();
@@ -185,6 +185,18 @@ describe("engine: abuse is not an opt-out, and an opt-out is not abuse", () => {
       expect(tms.appliedWrites).toHaveLength(0);
     },
   );
+
+  // Owner decision 2026-12-27: a clearly directed request to be left alone is a permanent opt-out, rude or not.
+  it.each(["Idiots, leave me alone", "Useless people, remove my number", "Bloody spammers, take me off your list"])("a rude request to be left alone is an opt-out: %s", async (t) => {
+    const { tms, suppression, say } = rig();
+    const r = await say(t, { intent: "abuse" });
+    expect(r.state.status).toBe("opted_out");
+    expect(r.trace.category).toBe("opt_out");
+    expect(suppression.count()).toBe(1);
+    expect(tms.appliedWrites.map((w) => w.actionType)).toEqual(["opt_out"]);
+    expect((await say("yes", { intent: "confirm_yes" })).messages).toEqual([]);
+    expect(tms.appliedWrites).toHaveLength(1);
+  });
 
   it("an insult word does not close a chat the model read as a delivery request", async () => {
     expect((await rig().say("The old charger is useless, deliver tomorrow evening", { intent: "reattempt" })).state.pending?.actionType).toBe("reattempt");

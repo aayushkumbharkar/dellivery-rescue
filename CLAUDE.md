@@ -49,13 +49,14 @@ This is an NDR (failed delivery) recovery platform. It runs on Cloudflare Worker
    - one active reattempt per AWB;
    - an existing booking goes to human review;
    - no mutation after a verified RTO;
-   - no write after an opt-out;
+   - no write after an opt-out, by anyone; the executor checks right before every write, retry and recovery;
    - never submit a Sunday or a date outside today..today+3 (IST), and never change a date silently;
    - `payment_link` is only ever the TMS value.
 4. **Opt-out.**
    - Production: contact scope via the HMAC of the normalized phone, per tenant + brand.
    - Shipment scope: only for evaluator tenants with `EVAL_API_ENABLED=true`.
    - Only a standalone `STOP` is the gold command. Natural-language opt-out is a separate lexicon.
+   - A call-only or time-bound wish is a contact preference, never an opt-out (`docs/contact-policy.md`).
    - Suppression is checked when a reminder fires.
 5. **Conversation shape.**
    - One concise yes/no readback after the data turn; execute only on a bare confirmation.

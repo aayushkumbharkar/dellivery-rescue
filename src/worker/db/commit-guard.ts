@@ -30,8 +30,15 @@ export function guardBinds(g: CommitGuard): [string, string, number, string, num
   return [g.tenantId, g.conversationId, g.version, g.owner, g.fence];
 }
 
-/** An UPDATE that applies only inside a committed fenced batch: appends `AND EXISTS(...)`. */
-export function guardedUpdate(db: D1Database, sql: string, binds: unknown[], g: CommitGuard | undefined): D1PreparedStatement {
+/** Any other condition a statement of a batch can carry. */
+export interface SqlCondition {
+  sql: string;
+  binds: unknown[];
+}
+
+/** An UPDATE that applies only inside a committed fenced batch (or under another condition): appends `AND EXISTS(...)`. */
+export function guardedUpdate(db: D1Database, sql: string, binds: unknown[], g: CommitGuard | SqlCondition | undefined): D1PreparedStatement {
   if (!g) return db.prepare(sql).bind(...binds);
+  if ("sql" in g) return db.prepare(`${sql} AND ${g.sql}`).bind(...binds, ...g.binds);
   return db.prepare(`${sql} AND ${GUARD_SQL}`).bind(...binds, ...guardBinds(g));
 }

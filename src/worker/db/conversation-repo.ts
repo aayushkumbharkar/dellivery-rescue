@@ -19,7 +19,7 @@
 import type { EngineState } from "../../domain/conversation/engine";
 import { decryptField, encryptField } from "../../domain/privacy/crypto";
 import type { ConversationStateName, Language, ProtectedCustomer, Script } from "../../shared/contracts/domain";
-import { GUARD_SQL, guardBinds, type CommitGuard } from "./commit-guard";
+import { GUARD_SQL, guardBinds, type CommitGuard, type SqlCondition } from "./commit-guard";
 
 export interface ConversationRow {
   id: string;
@@ -60,6 +60,8 @@ export interface ConversationLease {
   owner: string;
   fence: number;
   expiresAt: number;
+  /** For a customer's turn: when it began, on the business clock. */
+  wroteAt: number | null;
 }
 
 export interface StoredMessage {
@@ -153,17 +155,23 @@ export class ConversationRepository {
   /**
    * Takes the conversation's turn lease if it is free or expired (wall clock). Each
    * acquisition increments lease_fence, so an older owner's fence can never match again.
+   * `wroteAt`: a customer's message is what takes it.
    */
-  async acquireLease(tenantId: string, id: string, owner: string, wallNow: number, ttlMs: number): Promise<ConversationLease | null> {
+  async acquireLease(tenantId: string, id: string, owner: string, wallNow: number, ttlMs: number, wroteAt: number | null = null): Promise<ConversationLease | null> {
     const r = await this.db
       .prepare(
-        `UPDATE conversations SET lease_owner = ?, lease_expires_at = ?, lease_fence = lease_fence + 1
+        `UPDATE conversations SET lease_owner = ?, lease_expires_at = ?, lease_fence = lease_fence + 1, customer_wrote_at = MAX(COALESCE(?, customer_wrote_at, 0), COALESCE(customer_wrote_at, 0))
          WHERE tenant_id = ? AND id = ? AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
          RETURNING lease_fence, lease_expires_at`,
       )
-      .bind(owner, wallNow + ttlMs, tenantId, id, wallNow)
+      .bind(owner, wallNow + ttlMs, wroteAt, tenantId, id, wallNow)
       .first<{ lease_fence: number; lease_expires_at: number }>();
-    return r ? { tenantId, conversationId: id, owner, fence: r.lease_fence, expiresAt: r.lease_expires_at } : null;
+    return r ? { tenantId, conversationId: id, owner, fence: r.lease_fence, expiresAt: r.lease_expires_at, wroteAt } : null;
+  }
+
+  /** The customer wrote, whether or not the message can be handled. Needs no lease: it moves no state or version. */
+  async customerWrote(tenantId: string, id: string, at: number): Promise<void> {
+    await this.db.prepare("UPDATE conversations SET customer_wrote_at = MAX(?, COALESCE(customer_wrote_at, 0)) WHERE tenant_id = ? AND id = ?").bind(at, tenantId, id).run();
   }
 
   /** Releases only the lease this owner still holds (a newer owner's lease is untouched). */
@@ -200,7 +208,7 @@ export class ConversationRepository {
    * Fenced turn commit head: engine state + the inbound bookkeeping (last_inbound_at,
    * reminder cancelled) in ONE conditional update.
    */
-  turnCommitHead(row: ConversationRow, l: ConversationLease, wallNow: number, stateCt: string | null, m: TurnMetadata, now: number, outbound: boolean) {
+  turnCommitHead(row: ConversationRow, l: ConversationLease, wallNow: number, stateCt: string | null, m: TurnMetadata, now: number, outbound: boolean, extra?: { where: string; binds: unknown[] }) {
     return this.fencedHeadStmt(
       row,
       l,
@@ -209,6 +217,7 @@ export class ConversationRepository {
        last_outbound_at = CASE WHEN ? THEN ? ELSE last_outbound_at END, last_inbound_at = ?,
        reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?`,
       [m.state, m.language, m.script, stateCt, m.workflowStage, m.awaitingField, JSON.stringify(m.collectedFields), m.confirmationStatus, outbound ? 1 : 0, now, now, now],
+      extra,
     );
   }
 
@@ -226,21 +235,23 @@ export class ConversationRepository {
   /**
    * One encrypted message. seq = max + 1 inside the INSERT (turns are serialized by the
    * fenced D1 lease; messages_seq is the unique backstop). With `guard`, the row is written
-   * only if the batch's fenced head update took effect.
+   * only if the batch's fenced head update took effect; with `only`, only if that holds too.
    */
   async messageStmt(
     tenantId: string,
     conversationId: string,
     m: { direction: StoredMessage["direction"]; sender: StoredMessage["sender"]; text: string; masked: string | null; language: Language | null; at: number },
     guard?: CommitGuard,
+    only?: SqlCondition,
   ): Promise<{ id: string; stmt: D1PreparedStatement }> {
     const id = `msg_${crypto.randomUUID().replaceAll("-", "")}`;
     const ct = await encryptField(this.dataKeyB64, m.text, messageAad(tenantId, conversationId, id));
     const cols = "INSERT INTO messages (id, tenant_id, conversation_id, direction, sender, body_ct, masked_body, language, created_at, seq)";
     const values = "?, ?, ?, ?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE tenant_id = ? AND conversation_id = ?)";
     const binds = [id, tenantId, conversationId, m.direction, m.sender, ct, m.masked, m.language, m.at, tenantId, conversationId];
-    const stmt = guard
-      ? this.db.prepare(`${cols} SELECT ${values} WHERE ${GUARD_SQL}`).bind(...binds, ...guardBinds(guard))
+    const on = [...(guard ? [{ sql: GUARD_SQL, binds: guardBinds(guard) as unknown[] }] : []), ...(only ? [only] : [])];
+    const stmt = on.length
+      ? this.db.prepare(`${cols} SELECT ${values} WHERE ${on.map((c) => c.sql).join(" AND ")}`).bind(...binds, ...on.flatMap((c) => c.binds))
       : this.db.prepare(`${cols} VALUES (${values})`).bind(...binds);
     return { id, stmt };
   }

@@ -27,6 +27,7 @@ import type { LlmProvider } from "../../ai/provider";
 import { CloudflareWorkersAIProvider, WORKERS_AI_DEFAULT_MODEL, type AiBinding } from "../../ai/workers-ai-provider";
 import { addressFieldsFor } from "../chat/view";
 import { ADDRESS_FIELDS, type ChatAddressRequest } from "../../shared/contracts/chat";
+import { D1ContactPreferences, HELD_SQL } from "../db/d1-contact-preferences";
 import { releaseTarget, SETTLED_SQL, SHIPMENT_RTO_SQL, SUPPRESSED_SQL, TAKEABLE_SQL, takeoverBlocker } from "../console/takeover-rules";
 import { sanitizeDetail } from "../db/timeline";
 import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
@@ -35,24 +36,27 @@ import { ConversationEngine, type EngineContext, type EngineState, type TurnResu
 import { scriptForLanguage, detectLanguage } from "../../domain/conversation/language";
 import { T } from "../../domain/conversation/templates";
 import type { TurnToken } from "../../domain/conversation/turn-lock";
-import { ActionExecutor, type ExecuteResult } from "../../domain/ledger/executor";
+import { ActionExecutor, outcomeEvent, type ExecuteResult } from "../../domain/ledger/executor";
 import { sha256Hex } from "../../domain/ledger/idempotency";
+import type { ActionRecord } from "../../domain/ledger/ledger";
 import { createLogger, scrub, type Logger } from "../../domain/logging/logger";
-import { contactIdentityHmac, normalizePhone, resolveOptOutScope } from "../../domain/optout/scope";
+import { contactIdentityHmac, normalizePhone } from "../../domain/optout/scope";
 import { confirmationOf } from "../../domain/conversation/confirm";
-import { detectNaturalLanguageOptOut, isStandaloneStop } from "../../domain/policy/stop";
+import { liftedPreferences, readContactPreferences, type AskedWish } from "../../domain/policy/contact-preference";
+import { isOptOutMessage, isStandaloneStop } from "../../domain/policy/stop";
 import { decideReminderTimer, type ReminderState } from "../../domain/scheduler/reminder";
 import type { Clock } from "../../domain/time/ist";
 import type { BrandConfig } from "../../shared/contracts/brand";
 import { LanguageSchema, type ConversationStateName, type Language, type ProtectedCustomer, type TenantKind } from "../../shared/contracts/domain";
 import { ReasonCodeSchema, SLOTS, type TmsNdrEvent, type TmsShipment } from "../../shared/contracts/tms";
-import type { TmsClient, TmsPort } from "../../tms/port";
+import type { TmsClient } from "../../tms/port";
 import { loadActiveBrandConfig } from "../db/brand-config-repo";
-import { GUARD_SQL, guardBinds, guardedUpdate, type CommitGuard } from "../db/commit-guard";
+import { GUARD_SQL, guardBinds, guardedUpdate, type CommitGuard, type SqlCondition } from "../db/commit-guard";
 import { ConversationRepository, newConversationId, type ConversationLease, type ConversationRow, type TurnMetadata } from "../db/conversation-repo";
+import { consentTarget, type ConsentTarget } from "../db/consent-target";
 import { D1ActionLedger } from "../db/d1-action-ledger";
-import { D1SuppressionStore } from "../db/d1-suppression-store";
-import { timelineStmt, type TimelineEntry } from "../db/timeline";
+import { CONFIRMATION_OWED_SQL, D1SuppressionStore, OPT_OUT_COVERS_SQL } from "../db/d1-suppression-store";
+import { outcomeNotRecorded, timelineStmt, type TimelineEntry } from "../db/timeline";
 import { CredentialTenantConflictError } from "../db/tms-credential-store";
 import { evalApiEnabled, type AppEnv } from "../env";
 import { brandIdFor, caseIdFor, NdrIngestor, shipmentIdFor } from "../ingest/ndr-ingestor";
@@ -88,6 +92,8 @@ export type TurnOutcome = { kind: "ok"; messages: string[] } | ServiceError;
 export const EVAL_CREDENTIAL_TTL_MS = 7 * 24 * 60 * 60_000;
 export const TURN_LEASE_MS = 180_000;
 export const TIMER_LEASE_MS = 60_000;
+/** How often a reminder held back without a known end is looked at again. */
+export const OPEN_HOLD_RECHECK_MS = 24 * 60 * 60_000;
 export const DEFAULT_LOCK_WAIT_MS = 20_000;
 export const MAX_MESSAGE_CHARS = 4_000;
 
@@ -95,6 +101,8 @@ const ACTIVE_STATES: ReadonlySet<ConversationStateName> = new Set(["opened", "aw
 /** Finished conversations the engine still answers (fixed handoff text; never the provider or an action). */
 const TERMINAL_REPLY_STATES: ReadonlySet<ConversationStateName> = new Set(["escalated", "closed_polite", "verified_closed"]);
 const ESCALATABLE_STATES: ReadonlySet<ConversationStateName> = new Set(["opened", "awaiting_reply", "collecting_fields", "awaiting_confirmation"]);
+/** Over: a STOP here is stored and confirmed, and nothing else happens (owner decision B). */
+const FINISHED_STATES: ReadonlySet<ConversationStateName> = new Set(["closed_polite", "verified_closed"]);
 const NO_AGENT_STATES: ReadonlySet<ConversationStateName> = new Set(["ineligible", "needs_ops_review", "human_takeover"]);
 const CLOSING_INELIGIBLE = new Set(["NDR_CLOSED", "SHIPMENT_RTO", "SHIPMENT_OPTED_OUT", "OPTED_OUT"]);
 
@@ -166,7 +174,7 @@ function caseStatusFor(e: EligibilityResult): "in_progress" | "closed" | "needs_
   return CLOSING_INELIGIBLE.has(e.code) ? "closed" : "needs_ops_review";
 }
 
-function caseEligibilityStmt(db: D1Database, tenantId: string, caseId: string, e: EligibilityResult, now: number, g?: CommitGuard): D1PreparedStatement {
+function caseEligibilityStmt(db: D1Database, tenantId: string, caseId: string, e: EligibilityResult, now: number, g?: CommitGuard | SqlCondition): D1PreparedStatement {
   return guardedUpdate(
     db,
     "UPDATE ndr_cases SET eligibility = ?, eligibility_code = ?, eligibility_checked_at = ?, status = ?, updated_at = ? WHERE tenant_id = ? AND id = ?",
@@ -215,20 +223,12 @@ async function loadTurnContext(env: AppEnv, conv: ConversationRow): Promise<Turn
     .first<TurnContextRow>();
 }
 
-/** `refuseWrite` is asked immediately before every recovery write: a code stops it (an opt-out is never stopped). */
-function buildEngine(env: AppEnv, deps: ServiceDeps, client: TmsClient, config: BrandConfig, provider: LlmProvider, refuseWrite: () => Promise<string | null> = async () => null): ConversationEngine {
+/** `refuseWrite`: see ActionExecutor. */
+function buildEngine(env: AppEnv, deps: ServiceDeps, client: TmsClient, config: BrandConfig, provider: LlmProvider, refuseWrite?: () => Promise<string | null>): ConversationEngine {
   const ledger = new D1ActionLedger(env.DB, keys(env).data);
-  const port: TmsPort = {
-    getShipment: (awb) => client.getShipment(awb),
-    getPincode: (pin) => client.getPincode(pin),
-    write: async (type, awb, body, idem) => {
-      const code = type === "opt_out" ? null : await refuseWrite();
-      return code ? { kind: "rejected", status: 409, code } : client.write(type, awb, body, idem);
-    },
-  };
   return new ConversationEngine({
     gateway: new LlmGateway(provider),
-    executor: new ActionExecutor(port, ledger, deps.clock),
+    executor: new ActionExecutor(client, ledger, deps.clock, refuseWrite),
     tms: client,
     suppression: new D1SuppressionStore(env.DB, deps.clock),
     clock: deps.clock,
@@ -299,6 +299,11 @@ async function armOrRecord(env: AppEnv, deps: ServiceDeps, tenantId: string, con
 
 // ================================================================ start
 
+/** Opted out, or asked not to be messaged for now: nothing is sent first, not even an opener once more. */
+async function quiet(db: D1Database, conv: ConversationRow, now: number): Promise<boolean> {
+  return (await db.prepare(`SELECT 1 AS hit FROM conversations WHERE tenant_id = ? AND id = ? AND (${SUPPRESSED_SQL} OR ${HELD_SQL})`).bind(conv.tenant_id, conv.id, now).first()) !== null;
+}
+
 export interface StartInput {
   tenantId: string;
   tenantKind: TenantKind;
@@ -362,7 +367,7 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
   if (existing) {
     let messages: string[] = [];
     // R1: a case the TMS now reports closed gets nothing, not even the stored opener.
-    if (ACTIVE_STATES.has(existing.state) && existing.last_inbound_at === null && lookupStatus !== "closed") {
+    if (ACTIVE_STATES.has(existing.state) && existing.last_inbound_at === null && lookupStatus !== "closed" && !(await quiet(env.DB, existing, now))) {
       messages = (await repo.listMessages(tenantId, existing.id)).filter((m) => m.direction === "outbound").map((m) => m.text);
     }
     log.info("conversation_resumed", { conversation_id: existing.id, state: existing.state });
@@ -375,7 +380,11 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
   const phone = normalizePhone(ndr.customer.phone);
   const contactHmac = phone ? await contactIdentityHmac(keys(env).hmac, tenantId, brandId, phone) : null;
   const suppression = new D1SuppressionStore(env.DB, deps.clock);
-  const suppressed = contactHmac ? await suppression.isSuppressed({ tenantId, brandId, contactHmac, shipmentId }) : false;
+  // Without a phone too: an opt-out can be on the shipment.
+  const suppressed = await suppression.isSuppressed({ tenantId, brandId, contactHmac: contactHmac ?? "", shipmentId });
+  // An opener is a message we send first: not during a hold. Nothing is stored, so it can be started later.
+  const contactNow = await new D1ContactPreferences(env.DB).current({ tenantId, brandId, contactHmac: contactHmac ?? "", shipmentId }, now);
+  if (!suppressed && contactNow.held) return err(409, "CONTACT_HOLD");
   const ledger = new D1ActionLedger(env.DB, keys(env).data);
   const local = await ledger.localState(tenantId, shipmentId);
   const config = await loadActiveBrandConfig(env.DB, tenantId, brandId);
@@ -436,8 +445,8 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
   const opened = await engine.open(ctx);
   const meta = turnMetadata(opened.state, "none");
   const reminderDue = now + config.reminderDelayMinutes * 60_000;
+  const started: SqlCondition = { sql: "EXISTS (SELECT 1 FROM conversations WHERE tenant_id = ? AND id = ?)", binds: [tenantId, conversationId] };
   const stmts: D1PreparedStatement[] = [
-    caseEligibilityStmt(env.DB, tenantId, caseId, eligibility, now),
     repo.insertStmt({
       id: conversationId, tenant_id: tenantId, case_id: caseId, shipment_id: shipmentId, channel: input.channel, state: opened.state.status,
       language: meta.language, script: meta.script, state_ct: await repo.encryptState(tenantId, conversationId, opened.state),
@@ -446,22 +455,42 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
       collected_fields_json: JSON.stringify(meta.collectedFields), confirmation_status: "none", reminder_status: opened.messages.length ? "scheduled" : "none",
       last_inbound_at: null, last_outbound_at: opened.messages.length ? now : null, created_at: now, updated_at: now,
     }),
-    tl("conversation_started", "agent", { channel: input.channel, language, reason_code: reason.code }),
+    // A hold that lands after the check above wins inside the transaction: the chat is not started at all,
+    // and every statement below depends on its row. (With an opt-out as well, the opt-out decides.)
+    env.DB.prepare(`DELETE FROM conversations WHERE tenant_id = ? AND id = ? AND ? AND ${HELD_SQL} AND NOT ${SUPPRESSED_SQL}`).bind(tenantId, conversationId, opened.messages.length ? 1 : 0, now),
+    caseEligibilityStmt(env.DB, tenantId, caseId, eligibility, now, started),
+    timelineStmt(env.DB, { tenantId, shipmentId, caseId, conversationId, eventType: "conversation_started", actor: "agent", detail: { channel: input.channel, language, reason_code: reason.code }, at: now }, started),
   ];
+  // An opt-out that lands after the checks above wins inside the transaction: the chat then starts ended.
+  const live = { sql: `EXISTS (SELECT 1 FROM conversations WHERE tenant_id = ? AND id = ? AND NOT ${SUPPRESSED_SQL})`, binds: [tenantId, conversationId] };
+  const tlIfLive = (eventType: TimelineEntry["eventType"], actor: TimelineEntry["actor"], detail: TimelineEntry["detail"]) =>
+    timelineStmt(env.DB, { tenantId, shipmentId, caseId, conversationId, eventType, actor, detail, at: now }, live);
   for (const text of opened.messages) {
-    const m = await repo.messageStmt(tenantId, conversationId, { direction: "outbound", sender: "agent", text, masked: null, language, at: now });
-    stmts.push(m.stmt, tl("message_outbound", "agent", { message_id: m.id, kind: "opener" }));
+    const m = await repo.messageStmt(tenantId, conversationId, { direction: "outbound", sender: "agent", text, masked: null, language, at: now }, undefined, live);
+    stmts.push(m.stmt, tlIfLive("message_outbound", "agent", { message_id: m.id, kind: "opener" }));
   }
   if (opened.messages.length) {
     stmts.push(
-      env.DB.prepare("INSERT OR IGNORE INTO reminder_jobs (id, tenant_id, conversation_id, kind, due_at, status, created_at, updated_at) VALUES (?, ?, ?, 'reminder', ?, 'scheduled', ?, ?)").bind(
-        `rj_${conversationId}_reminder`, tenantId, conversationId, reminderDue, now, now,
+      env.DB.prepare(`INSERT OR IGNORE INTO reminder_jobs (id, tenant_id, conversation_id, kind, due_at, status, created_at, updated_at) SELECT ?, ?, ?, 'reminder', ?, 'scheduled', ?, ? WHERE ${live.sql}`).bind(
+        `rj_${conversationId}_reminder`, tenantId, conversationId, reminderDue, now, now, ...live.binds,
       ),
-      tl("reminder_scheduled", "system", { due_at: reminderDue, delay_minutes: config.reminderDelayMinutes }),
+      tlIfLive("reminder_scheduled", "system", { due_at: reminderDue, delay_minutes: config.reminderDelayMinutes }),
     );
   }
+  // An opt-out may also land before the opener is written, which then has no messages: the case ends all the same.
+  stmts.push(
+    env.DB.prepare(`UPDATE ndr_cases SET status = 'closed', outcome = 'opt_out' WHERE tenant_id = ? AND id = ? AND ${started.sql} AND NOT ${live.sql}`).bind(tenantId, caseId, ...started.binds, ...live.binds),
+    // Last: it decides nothing for the statements above.
+    env.DB.prepare(`UPDATE conversations SET state = 'opted_out', reminder_status = 'none', last_outbound_at = NULL WHERE tenant_id = ? AND id = ? AND ${SUPPRESSED_SQL}`).bind(tenantId, conversationId),
+  );
+  let sent = opened.messages.length > 0;
   try {
-    await env.DB.batch(stmts);
+    const done = await env.DB.batch(stmts);
+    if ((done[1]?.meta.changes ?? 0) > 0) {
+      log.info("conversation_held", { conversation_id: conversationId });
+      return err(409, "CONTACT_HOLD");
+    }
+    if (sent && (done.at(-1)?.meta.changes ?? 0) > 0) sent = false;
   } catch (e) {
     // Lost a race with a concurrent start for the same case: resume the winner (no second opener).
     if (/UNIQUE/i.test(e instanceof Error ? `${e.message} ${String((e as { cause?: unknown }).cause ?? "")}` : "")) {
@@ -470,9 +499,10 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
     }
     throw e;
   }
-  if (opened.messages.length) await armOrRecord(env, deps, tenantId, conversationId, "reminder", reminderDue);
-  log.info("conversation_started", { conversation_id: conversationId, language, reason_code: reason.code, outbound_count: opened.messages.length });
-  return { kind: "ok", conversationId, messages: opened.messages, resumed: false, eligibility };
+  const messages = sent ? opened.messages : [];
+  if (sent) await armOrRecord(env, deps, tenantId, conversationId, "reminder", reminderDue);
+  log.info("conversation_started", { conversation_id: conversationId, language, reason_code: reason.code, outbound_count: messages.length });
+  return { kind: "ok", conversationId, messages, resumed: false, eligibility };
 }
 
 // ================================================================ turn
@@ -484,10 +514,14 @@ export async function startConversation(env: AppEnv, deps: ServiceDeps, input: S
  */
 async function acquireLease(repo: ConversationRepository, deps: ServiceDeps, tenantId: string, conversationId: string, owner: string, ttlMs: number, waitMs: number): Promise<ConversationLease | null> {
   const deadline = Date.now() + waitMs;
-  for (;;) {
-    const l = await repo.acquireLease(tenantId, conversationId, owner, wallNow(deps), ttlMs);
+  // That the customer wrote is known at once, and again when the wait ends: the running turn, or recovery of
+  // one that died, may be about to act on an older message.
+  for (let first = true; ; first = false) {
+    const l = await repo.acquireLease(tenantId, conversationId, owner, wallNow(deps), ttlMs, deps.clock.now());
     if (l) return l;
-    if (Date.now() >= deadline) return null;
+    const over = Date.now() >= deadline;
+    if (first || over) await repo.customerWrote(tenantId, conversationId, deps.clock.now());
+    if (over) return null;
     await new Promise((res) => setTimeout(res, 20 + Math.floor(Math.random() * 40)));
   }
 }
@@ -499,6 +533,11 @@ interface TurnInput {
   readback?: number | undefined;
   form?: ChatAddressRequest;
 }
+
+/** The exact STOP, or its natural-language equivalent. Form values are address data, never a command. */
+const isOptOut = (input: TurnInput, conv: ConversationRow) => !input.form && isOptOutMessage(input.text, { addressField: inAddressField(conv) });
+/** The message answers a question about the address, as the engine sees it. */
+const inAddressField = (conv: ConversationRow) => conv.state === "collecting_fields" && conv.awaiting_field !== null;
 
 export function handleMessage(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, text: string, readback?: number): Promise<TurnOutcome> {
   return leasedTurn(env, deps, tenantId, conversationId, { text, readback }, providerFor(env, deps));
@@ -517,16 +556,66 @@ async function leasedTurn(env: AppEnv, deps: ServiceDeps, tenantId: string, conv
   const repo = new ConversationRepository(env.DB, keys(env).data);
   const first = await repo.get(tenantId, conversationId);
   if (!first) return err(404, "CONVERSATION_NOT_FOUND"); // tenant-scoped: another tenant's id is "not found"
-  if (!provider) return err(503, "PROVIDER_UNAVAILABLE");
+  const log = logger(deps);
+  // Known at once, whatever becomes of the message: recovery must not complete an older write over it.
+  // A STOP goes on even if this fails.
+  await repo.customerWrote(tenantId, conversationId, deps.clock.now()).catch((e: unknown) => {
+    if (!isOptOut(input, first)) throw e;
+  });
+  // An opt-out is recorded before anything that can wait or fail (the lease of a running turn, the TMS,
+  // the provider), so a write or a reply already on its way sees it.
+  // If it cannot be recorded nothing else happens: no confirmation, no TMS call, and the customer is told to resend.
+  const recordStop = async (): Promise<Stop | null> => {
+    try {
+      const target = await consentTarget(env, tenantId, first.shipment_id, first.contact_hmac);
+      if (target) await new D1SuppressionStore(env.DB, deps.clock).record({ ...target, source: isStandaloneStop(input.text) ? "stop_command" : "natural_language" });
+      return target && { target, earlier: false };
+    } catch (e) {
+      log.error("opt_out_not_recorded", { conversation_id: conversationId, error: e instanceof Error ? e.name : "unknown" });
+      return null;
+    }
+  };
+  let stop: Stop | null = null;
+  if (isOptOut(input, first)) {
+    stop = await recordStop();
+    if (!stop) return err(503, "OPT_OUT_NOT_RECORDED", 5);
+  }
+  /** The turn cannot run, but what the customer asked for is kept. Never a lift: that needs the whole turn. */
+  const keepWishes = async () => {
+    if (!stop && !input.form) await storeWishes(env, deps, first, input.text, null, false).catch((e: unknown) => log.error("contact_preference_not_recorded", { conversation_id: conversationId, error: e instanceof Error ? e.name : "unknown" }));
+  };
+  // An opt-out never reaches the provider, so it needs none.
+  const llm = provider ?? (stop ? new MockProvider() : null);
+  if (!llm) {
+    await keepWishes();
+    return err(503, "PROVIDER_UNAVAILABLE");
+  }
 
-  const lease = await acquireLease(repo, deps, tenantId, conversationId, `turn_${crypto.randomUUID()}`, TURN_LEASE_MS, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS);
-  if (!lease) return err(409, "CONVERSATION_BUSY");
-  try {
-    // Takeover epoch token (DO): null while a human has the conversation.
-    const token = await agentToken(env, deps, repo, tenantId, conversationId);
-    return await runTurn(env, deps, repo, tenantId, conversationId, input, lease, token, provider);
-  } finally {
-    await repo.releaseLease(lease).catch(() => undefined);
+  for (let attempt = 1; ; attempt++) {
+    const lease = await acquireLease(repo, deps, tenantId, conversationId, `turn_${crypto.randomUUID()}`, TURN_LEASE_MS, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS);
+    if (!lease) {
+      await keepWishes();
+      return err(409, stop ? "OPT_OUT_SAVED" : "CONVERSATION_BUSY");
+    }
+    let out: TurnOutcome;
+    try {
+      // Takeover epoch token (DO): null while a human has the conversation.
+      const token = await agentToken(env, deps, repo, tenantId, conversationId);
+      const conv = (await repo.get(tenantId, conversationId))!; // under the lease; conv.version is the fence's expected version
+      // The turn before this one may have ended the address question that made "stop" part of an address.
+      if (!stop && isOptOut(input, conv)) {
+        stop = await recordStop();
+        if (!stop) return err(503, "OPT_OUT_NOT_RECORDED", 5);
+      }
+      stop ??= await owedStop(env, conv);
+      out = await runTurn(env, deps, repo, conv, input, lease, token, llm, stop);
+    } finally {
+      await repo.releaseLease(lease).catch(() => undefined);
+    }
+    // A STOP means the same whatever moved the conversation on, and a superseded turn stored nothing: run it again.
+    if (!stop || out.kind !== "error" || out.code !== "TURN_SUPERSEDED") return out;
+    // The opt-out stands; only its confirmation is still owed, and the next message gets it.
+    if (attempt >= 3) return err(409, "OPT_OUT_SAVED");
   }
 }
 
@@ -544,30 +633,88 @@ async function agentToken(env: AppEnv, deps: ServiceDeps, repo: ConversationRepo
   return stub.beginAgentTurn();
 }
 
+/** An opt-out this turn has to honour and confirm. `earlier`: from a message whose own turn could not. */
+interface Stop {
+  target: ConsentTarget;
+  earlier: boolean;
+}
+
+/**
+ * A stored STOP whose confirmation is still owed: the customer's next message, whatever it says, is handled as
+ * that STOP. One that lands during this turn is waiting for its own turn, and is answered there.
+ */
+async function owedStop(env: AppEnv, conv: ConversationRow): Promise<Stop | null> {
+  const owed = await env.DB.prepare(`SELECT 1 AS hit FROM conversations WHERE tenant_id = ? AND id = ? AND ${CONFIRMATION_OWED_SQL}`).bind(conv.tenant_id, conv.id).first();
+  const target = owed ? await consentTarget(env, conv.tenant_id, conv.shipment_id, conv.contact_hmac) : null;
+  return target && { target, earlier: true };
+}
+
+/** Stores the wishes in a message and, with `lift`, ends those it takes back. */
+async function storeWishes(env: AppEnv, deps: ServiceDeps, conv: ConversationRow, text: string, asked: AskedWish | null, lift: boolean): Promise<void> {
+  const now = deps.clock.now();
+  const log = logger(deps);
+  // The address field is judged as the engine judges it, so that what is acknowledged is what is stored.
+  const wishes = readContactPreferences(text, now, { addressField: inAddressField(conv), asked });
+  // Only an explicit change ("you can message me now") or its time ends a wish; an ordinary message does not.
+  const lifted = lift ? liftedPreferences(text) : [];
+  if (!wishes && lifted.length === 0) return;
+  const target = await consentTarget(env, conv.tenant_id, conv.shipment_id, conv.contact_hmac);
+  const store = new D1ContactPreferences(env.DB);
+  if (target && lifted.length > 0) await store.lift(target, lifted, now);
+  for (const kind of lifted) log.info("contact_preference_lifted", { conversation_id: conv.id, kind });
+  // Recorded after: "you can call me now, but don't message me until 5 pm" lifts one and sets the other.
+  for (const p of wishes?.preferences ?? []) {
+    if (target) await store.record(target, p, now);
+    log.info("contact_preference_recorded", { conversation_id: conv.id, kind: p.kind, scope: target?.scope ?? null });
+  }
+}
+
+/**
+ * Owner decision 8. A person still works on this shipment: an operator holds a chat, or one of its cases or
+ * chats waits for Ops. The TMS then hears of an opt-out even though the delivery case is closed.
+ */
+async function opsActive(db: D1Database, conv: ConversationRow): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT EXISTS (SELECT 1 FROM ndr_cases WHERE tenant_id = ?1 AND shipment_id = ?2 AND status IN ('needs_ops_review', 'escalated'))
+         OR EXISTS (SELECT 1 FROM conversations WHERE tenant_id = ?1 AND shipment_id = ?2 AND state IN ('human_takeover', 'needs_ops_review', 'escalated')) AS active`,
+    )
+    .bind(conv.tenant_id, conv.shipment_id)
+    .first<{ active: number }>();
+  return !!row?.active;
+}
+
 async function runTurn(
   env: AppEnv,
   deps: ServiceDeps,
   repo: ConversationRepository,
-  tenantId: string,
-  conversationId: string,
+  conv: ConversationRow,
   input: TurnInput,
   lease: ConversationLease,
   token: TurnToken | null,
   provider: LlmProvider,
+  /** Already recorded by leasedTurn. */
+  stop: Stop | null,
 ): Promise<TurnOutcome> {
-  const now = deps.clock.now();
-  const conv = (await repo.get(tenantId, conversationId))!; // reload under the lease; conv.version is the fence's expected version
+  // When the turn began: later messages, and only those, are later than anything it does.
+  const now = lease.wroteAt ?? deps.clock.now();
+  const { tenant_id: tenantId, id: conversationId } = conv;
   const { text, form } = input;
-  if (form) {
+  if (form && !stop) {
     // Checked under the lease: a turn that ran first may have moved the conversation on.
     const needed = addressFieldsFor(conv);
     if (needed.length === 0 || token === null) return err(409, "ADDRESS_NOT_EXPECTED");
     if (needed.some((f) => !form[f])) return err(409, "TURN_SUPERSEDED");
   }
-  if (input.readback !== undefined && input.readback !== conv.version && confirmationOf(text) !== null) return err(409, "TURN_SUPERSEDED");
+  if (!stop && input.readback !== undefined && input.readback !== conv.version && confirmationOf(text) !== null) return err(409, "TURN_SUPERSEDED");
   const customer = await repo.decryptCustomer(conv);
   const log = logger(deps, sensitiveOf(customer));
-  const tl = (eventType: TimelineEntry["eventType"], actor: TimelineEntry["actor"], detail: TimelineEntry["detail"], g: CommitGuard): D1PreparedStatement =>
+  /** Our own question about a preference can only be answered to us, not to an operator. */
+  const agentAnswers = token !== null && !NO_AGENT_STATES.has(conv.state) && conv.state !== "opted_out";
+  const prev = stop || !agentAnswers ? null : await repo.decryptState(conv);
+  // Kept whatever the conversation's state (a takeover included) and whether or not the TMS answers.
+  if (!form && !stop) await storeWishes(env, deps, conv, text, prev?.asked ?? null, true);
+  const tl = (eventType: TimelineEntry["eventType"], actor: TimelineEntry["actor"], detail: TimelineEntry["detail"], g: CommitGuard | SqlCondition): D1PreparedStatement =>
     timelineStmt(env.DB, { tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, conversationId, eventType, actor, detail, at: now }, g);
 
   /**
@@ -599,32 +746,41 @@ async function runTurn(
     if ((results[3]?.meta.changes ?? 0) > 0) await actorFor(env, conversationId).cancelTimer().catch(() => undefined);
     return true;
   };
-  const superseded = err(409, "TURN_SUPERSEDED");
+  /** What this turn's ActionExecutor call did. It stands even if the turn itself is refused. */
+  let acted: { ex: ExecuteResult; payload: Record<string, unknown> } | null = null;
+  /** Nothing of this turn is stored except the real outcome of a write it made. */
+  const recordActed = async (stage: "superseded_turn" | "eligibility_unknown"): Promise<void> => {
+    if (!acted?.ex.actionId || acted.ex.outcome === "noop") return;
+    const { ex, payload } = acted;
+    await env.DB.batch(outcomeStmts(env.DB, { id: ex.actionId!, tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, actionType: ex.actionType, payload }, ex, now, stage));
+  };
+  /** The conversation moved on. */
+  const superseded = async (): Promise<ServiceError> => {
+    await recordActed("superseded_turn");
+    return err(409, "TURN_SUPERSEDED");
+  };
   const inboundOnly = (wall: number) => repo.inboundOnlyHead(conv, lease, wall, now);
   const none = async () => [];
 
   /** Timeline (and, when verified, the local shipment mirror) for one ActionExecutor result of this turn. */
   const actionStmts = (ex: ExecuteResult, confirmed: Record<string, unknown> | null, g: CommitGuard): D1PreparedStatement[] => {
-    const kind = ex.outcome === "verified" ? "action_verified" : ex.outcome === "needs_human_review" ? "action_needs_human_review" : ex.outcome === "failed" ? "action_failed" : "policy_denied";
-    const s = [tl(kind, "system", { action_id: ex.actionId ?? null, action_type: ex.actionType, outcome: ex.outcome, code: ex.code ?? null, reconciled: ex.reconciled ?? false }, g)];
+    const once = ex.actionId ? outcomeNotRecorded({ id: ex.actionId, tenantId, shipmentId: conv.shipment_id }, ex.unresolved) : null;
+    const s = [tl(outcomeEvent(ex), "system", { action_id: ex.actionId ?? null, action_type: ex.actionType, outcome: ex.outcome, code: ex.code ?? null, reconciled: ex.reconciled ?? false }, once ? { sql: `${GUARD_SQL} AND ${once.sql}`, binds: [...guardBinds(g), ...once.binds] } : g)];
     if (ex.outcome === "verified") s.push(...verifiedShipmentSync(env.DB, tenantId, conv.shipment_id, ex.actionType, confirmed, now, g));
     return s;
   };
 
   /**
-   * D3-11: the exact standalone STOP is honoured whatever the case's eligibility or the
-   * conversation's state. Local suppression first, in the established scope (evaluator:
-   * shipment; production: tenant + brand + contact HMAC), then the TMS opt-out through the
+   * D3-11: a STOP (or its natural-language equivalent) is honoured whatever the case's eligibility or the
+   * conversation's state. The local suppression was recorded before the turn (leasedTurn), in the
+   * scope of `stop`; this adds the TMS opt-out through the
    * ActionExecutor, which is idempotent: a verified or unresolved opt-out is a no-op without a
-   * TMS call, a failed or deferred one is retried by the next STOP. Never a reply, the provider
+   * TMS call, a failed or deferred one is retried by the next STOP. Never the provider
    * or a recovery action. Returns the statements the turn's fenced commit adds.
    */
-  const standalone = !form && isStandaloneStop(text);
-  const applyStop = async (tenantKind: TenantKind | null, client: TmsClient | null, awb: string | null) => {
-    const scope = tenantKind ? resolveOptOutScope({ tenantKind, evalApiEnabled: evalApiEnabled(env) }) : null;
-    if (scope && conv.brand_id && (scope === "shipment" || conv.contact_hmac)) {
-      await new D1SuppressionStore(env.DB, deps.clock).record({ tenantId, brandId: conv.brand_id, scope, contactHmac: conv.contact_hmac ?? "", shipmentId: conv.shipment_id, source: standalone ? "stop_command" : "natural_language" });
-    }
+  const stopSource = stop?.earlier ? "earlier_message" : isStandaloneStop(text) ? "opt_out_command" : "opt_out_natural_language";
+  const applyStop = async (client: TmsClient | null, awb: string | null) => {
+    const scope = stop!.target.scope;
     const ex =
       client && awb
         ? await new ActionExecutor(client, new D1ActionLedger(env.DB, keys(env).data), deps.clock).execute({
@@ -635,37 +791,70 @@ async function runTurn(
             actionType: "opt_out",
             payload: {},
             createdBy: "agent",
+            requestedAt: now,
           })
         : null;
+    if (ex) acted = { ex, payload: {} };
     const recorded = await env.DB.prepare("SELECT 1 AS hit FROM shipment_timeline WHERE tenant_id = ? AND conversation_id = ? AND event_type = 'opt_out_recorded' LIMIT 1")
       .bind(tenantId, conversationId)
       .first();
     log.info("turn_stop_honoured", { conversation_id: conversationId, state: conv.state, scope, opt_out_outcome: ex?.outcome ?? null, opt_out_code: ex?.code ?? null });
     return async (g: CommitGuard): Promise<D1PreparedStatement[]> => [
-      ...(recorded ? [] : [tl("opt_out_recorded", "customer", { scope, source: standalone ? "opt_out_command" : "opt_out_natural_language" }, g)]),
+      ...(recorded ? [] : [tl("opt_out_recorded", "customer", { scope, source: stopSource }, g)]),
       ...(ex && ex.outcome !== "noop" ? actionStmts(ex, null, g) : []),
     ];
   };
 
-  /** STOP on an in-progress conversation that gets no reply (eligibility unknown, or the contact already suppressed). */
-  const commitStopInProgress = async (stopStmts: (g: CommitGuard) => Promise<D1PreparedStatement[]>): Promise<TurnOutcome> => {
-    const ok = await commit(
-      (wall) =>
-        repo.fencedHeadStmt(conv, lease, wall, "state = 'opted_out', last_inbound_at = ?, reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?", [now, now]),
-      async (g) => [
-        ...(await stopStmts(g)),
-        guardedUpdate(env.DB, "UPDATE ndr_cases SET status = 'closed', outcome = 'opt_out', updated_at = ? WHERE tenant_id = ? AND id = ?", [now, tenantId, conv.case_id], g),
-        tl("conversation_closed", "system", { state: "opted_out" }, g),
-      ],
-    );
-    return ok ? { kind: "ok", messages: [] } : superseded;
+  /**
+   * Commits a turn that gets no reply, except the one confirmation of a STOP. Whether that is still owed is
+   * decided inside the transaction from customer_opt_outs.confirmed_at, never from this request: a STOP that
+   * waited for a running turn, was sent twice, or came during a TMS outage is confirmed exactly once. If its
+   * own turn never got that far, the customer's next message, whatever it says, brings the confirmation.
+   */
+  const commitSilent = async (head: Parameters<typeof commit>[0], rest: (g: CommitGuard) => Promise<D1PreparedStatement[]>): Promise<TurnOutcome> => {
+    const brandId = stop?.target.brandId;
+    if (!brandId) return (await commit(head, rest)) ? { kind: "ok", messages: [] } : superseded();
+    const { supportedLanguages } = await loadActiveBrandConfig(env.DB, tenantId, brandId);
+    const said = conv.awaiting_field === null ? detectLanguage(text) : null;
+    const language = said && supportedLanguages.includes(said) ? said : conv.language;
+    const reply = T.optOutConfirmed(language);
+    let id = "";
+    const ok = await commit(head, async (g) => {
+      const owed = { sql: `EXISTS (SELECT 1 FROM conversations WHERE tenant_id = ? AND id = ? AND ${CONFIRMATION_OWED_SQL})`, binds: [tenantId, conversationId] };
+      const m = await repo.messageStmt(tenantId, conversationId, { direction: "outbound", sender: "agent", text: reply, masked: null, language, at: now }, g, owed);
+      id = m.id;
+      const stored = { sql: "EXISTS (SELECT 1 FROM messages WHERE id = ?)", binds: [id] };
+      return [
+        ...(await rest(g)),
+        m.stmt,
+        tl("message_outbound", "agent", { message_id: id, kind: "opt_out_confirmation" }, stored),
+        env.DB.prepare(`UPDATE conversations SET last_outbound_at = ? WHERE tenant_id = ? AND id = ? AND ${stored.sql}`).bind(now, tenantId, conversationId, id),
+        env.DB.prepare(`UPDATE customer_opt_outs AS o SET confirmed_at = ? WHERE o.confirmed_at IS NULL AND ${stored.sql} AND EXISTS (SELECT 1 FROM conversations WHERE tenant_id = ? AND id = ? AND ${OPT_OUT_COVERS_SQL})`).bind(now, id, tenantId, conversationId),
+      ];
+    });
+    if (!ok) return superseded();
+    const confirmed = await env.DB.prepare("SELECT 1 AS hit FROM messages WHERE id = ?").bind(id).first();
+    return { kind: "ok", messages: confirmed ? [reply] : [] };
+  };
+
+  /** Ends an in-progress conversation as opted out: for a STOP with its confirmation, for any other message silently. */
+  const endOptedOut = async (stopStmts: (g: CommitGuard) => Promise<D1PreparedStatement[]>): Promise<TurnOutcome> => {
+    const head = (wall: number) =>
+        repo.fencedHeadStmt(conv, lease, wall, "state = 'opted_out', workflow_stage = 'opt_out', awaiting_field = NULL, confirmation_status = CASE WHEN confirmation_status = 'awaiting' THEN 'none' ELSE confirmation_status END, last_inbound_at = ?, reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, updated_at = ?", [now, now]);
+    const rest = async (g: CommitGuard) => [
+      ...(await stopStmts(g)),
+      guardedUpdate(env.DB, "UPDATE ndr_cases SET status = 'closed', outcome = 'opt_out', updated_at = ? WHERE tenant_id = ? AND id = ?", [now, tenantId, conv.case_id], g),
+      tl("conversation_closed", "system", { state: "opted_out" }, g),
+    ];
+    return commitSilent(head, rest);
   };
 
   /**
    * D3-10 / D3-12: a confirmed-closed, ineligible or contradictory case found by a fresh check
    * (stage "turn": before the engine; "pre_reply": after it, immediately before the reply would
    * be committed). In-progress conversations become ineligible / needs_ops_review (case too);
-   * finished ones keep their final state and case outcome and only record the code. Silent.
+   * finished ones keep their final state and case outcome and only record the code. Silent, except
+   * for the one confirmation of a STOP.
    */
   const commitIneligible = async (
     gate: Extract<TurnGate, { kind: "decided" }>,
@@ -676,7 +865,7 @@ async function runTurn(
     if (r.eligible) throw new Error("commitIneligible: eligible result");
     const inProgress = ACTIVE_STATES.has(conv.state);
     const reason = r.code !== "NDR_CLOSED" ? "ineligible_during_conversation" : inProgress ? "ndr_closed_during_conversation" : "ndr_closed_after_conversation_end";
-    const committed = await commit(
+    const out = await commitSilent(
       (wall) =>
         inProgress
           ? repo.fencedHeadStmt(
@@ -700,41 +889,40 @@ async function runTurn(
           : tl("conversation_closed", "system", { state: inProgress ? "ineligible" : conv.state, stage, code: r.code, reason }, g),
       ],
     );
-    if (!committed) return superseded;
-    log.info("turn_case_ineligible", { conversation_id: conversationId, disposition: r.disposition, code: r.code, stage });
-    return { kind: "ok", messages: [] };
+    if (out.kind === "ok") log.info("turn_case_ineligible", { conversation_id: conversationId, disposition: r.disposition, code: r.code, stage });
+    return out;
   };
 
-  // During a takeover no engine reads the text, so a natural-language opt-out is honoured here too.
-  const stop = standalone || (!form && conv.state === "human_takeover" && detectNaturalLanguageOptOut(text));
-  // 0. D3-11: a standalone STOP anywhere but an in-progress, agent-held conversation (closed,
-  //    ineligible, finished, opted out, taken over): honoured silently, no eligibility read needed.
+  // 0. D3-11, owner decision B: a STOP anywhere but an in-progress, agent-held conversation (closed,
+  //    ineligible, finished, opted out, taken over): honoured and confirmed once, no eligibility read
+  //    needed. The state does not change. A closed case or finished chat makes no TMS call either, unless a
+  //    person still works on the shipment (owner decision 8).
   if (stop && !(ACTIVE_STATES.has(conv.state) && token !== null)) {
+    const over = FINISHED_STATES.has(conv.state) || CLOSING_INELIGIBLE.has(conv.eligibility_code ?? "");
+    if (over && !(await opsActive(env.DB, conv))) return commitSilent(inboundOnly, await applyStop(null, null));
     const sctx = await loadTurnContext(env, conv);
     const skey = conv.credential_id ? await credentialStore(env).getKeyById(tenantId, conv.credential_id, now) : null;
     if (!skey) log.warn("turn_stop_credential_unavailable", { conversation_id: conversationId });
     const sclient = skey ? await tmsClientForKey(env, skey, "interactive", deps) : null;
-    const stopStmts = await applyStop(sctx?.tenant_kind ?? null, sclient, sctx?.awb ?? null);
-    if (!(await commit(inboundOnly, stopStmts))) return superseded;
-    return { kind: "ok", messages: [] };
+    return commitSilent(inboundOnly, await applyStop(sclient, sctx?.awb ?? null));
   }
 
   // 1. No automated reply for non-outbound cases or during a human takeover: record the inbound message only.
-  if (NO_AGENT_STATES.has(conv.state) || token === null) {
-    if (!(await commit(inboundOnly, none))) return superseded;
+  //    Nor after an opt-out: the message is kept, and nothing is asked of the TMS, the provider or the engine.
+  if (NO_AGENT_STATES.has(conv.state) || conv.state === "opted_out" || token === null) {
     log.info("turn_no_agent", { conversation_id: conversationId, state: conv.state, taken_over: token === null });
-    return { kind: "ok", messages: [] };
+    return commitSilent(inboundOnly, none);
   }
   // A finished conversation whose case was already found closed / ineligible: silent, no TMS read.
   if (TERMINAL_REPLY_STATES.has(conv.state) && conv.eligibility_code !== null) {
-    if (!(await commit(inboundOnly, none))) return superseded;
     log.info("turn_no_agent", { conversation_id: conversationId, state: conv.state, code: conv.eligibility_code });
-    return { kind: "ok", messages: [] };
+    return commitSilent(inboundOnly, none);
   }
   const tctx = await loadTurnContext(env, conv);
   if (!tctx || !conv.credential_id || !conv.brand_id) {
     log.error("turn_context_missing", { conversation_id: conversationId });
-    if (!(await commit(inboundOnly, none))) return superseded;
+    if (stop) return endOptedOut(await applyStop(null, null));
+    if (!(await commit(inboundOnly, none))) return superseded();
     return err(503, "CONVERSATION_STATE_UNAVAILABLE");
   }
 
@@ -742,7 +930,8 @@ async function runTurn(
   const apiKey = await credentialStore(env).getKeyById(tenantId, conv.credential_id, now);
   if (!apiKey) {
     log.warn("turn_credential_unavailable", { conversation_id: conversationId });
-    if (!(await commit(inboundOnly, none))) return superseded;
+    if (stop) return endOptedOut(await applyStop(null, null));
+    if (!(await commit(inboundOnly, none))) return superseded();
     return err(503, "CREDENTIAL_UNAVAILABLE");
   }
   const client = await tmsClientForKey(env, apiKey, "interactive", deps);
@@ -755,33 +944,36 @@ async function runTurn(
   if (ACTIVE_STATES.has(conv.state) || TERMINAL_REPLY_STATES.has(conv.state)) {
     const gate = await turnEligibility(env, client, conv, tctx.awb, config);
     if (gate.kind === "unknown") {
-      log.warn("turn_eligibility_unknown", { conversation_id: conversationId, reason: gate.reason, stop });
-      // D3-11: a STOP does not depend on eligibility; it is honoured, without a reply while eligibility is unknown.
-      if (stop) return commitStopInProgress(await applyStop(tctx.tenant_kind, client, tctx.awb));
+      log.warn("turn_eligibility_unknown", { conversation_id: conversationId, reason: gate.reason, stop: stop !== null });
+      // D3-11: a STOP does not depend on eligibility; it is honoured and confirmed while the TMS is down.
+      if (stop) return endOptedOut(await applyStop(client, tctx.awb));
       // Unknown is not closed: nothing is persisted, the state is unchanged, the client retries.
       return gate.error;
     }
-    if (!gate.result.eligible) return commitIneligible(gate, "turn", stop ? await applyStop(tctx.tenant_kind, client, tctx.awb) : none);
-    // D3-11: a STOP from an already-suppressed contact would get no engine opt-out (and no TMS retry).
-    if (stop && (await new D1SuppressionStore(env.DB, deps.clock).isSuppressed({ tenantId, brandId: conv.brand_id, contactHmac: conv.contact_hmac ?? "", shipmentId: conv.shipment_id }))) {
-      return commitStopInProgress(await applyStop(tctx.tenant_kind, client, tctx.awb));
+    // Opted out at the TMS is no reason to leave the STOP that did it (in a turn that was superseded) unanswered.
+    const byOptOut = !gate.result.eligible && (gate.result.code === "SHIPMENT_OPTED_OUT" || gate.result.code === "OPTED_OUT");
+    if (!gate.result.eligible && !(stop && byOptOut && ACTIVE_STATES.has(conv.state))) {
+      const over = CLOSING_INELIGIBLE.has(gate.result.code) && !(await opsActive(env.DB, conv));
+      return commitIneligible(gate, "turn", stop ? await applyStop(over ? null : client, tctx.awb) : none);
     }
   }
+  if (stop) {
+    const stopStmts = await applyStop(client, tctx.awb);
+    return endOptedOut(async (g) => [tl("intent_classified", "agent", { intent: stopSource, category: "opt_out", llm: "not_called" }, g), ...(await stopStmts(g))]);
+  }
 
-  const prev = await repo.decryptState(conv);
   if (!prev || !customer || !conv.contact_hmac) {
     log.error("turn_context_missing", { conversation_id: conversationId });
-    if (!(await commit(inboundOnly, none))) return superseded;
+    if (!(await commit(inboundOnly, none))) return superseded();
     return err(503, "CONVERSATION_STATE_UNAVAILABLE");
   }
   // The D1 state column is authoritative (escalation/takeover/eligibility change it outside the engine).
   prev.status = conv.state;
   // A release hands the chat back outside address collection: the next message is not an address line.
   if (prev.status !== "collecting_fields") prev.awaitingField = null;
-  // The turn's own checks are seconds old by the time of a write: a takeover or an opt-out may have landed since.
-  const contact = { tenantId, brandId: conv.brand_id, contactHmac: conv.contact_hmac, shipmentId: conv.shipment_id };
+  // The turn's own checks are seconds old by the time of a write: a takeover may have landed since.
+  // (The executor itself checks for an opt-out at the same moment.)
   const refuseWrite = async () => {
-    if (await new D1SuppressionStore(env.DB, deps.clock).isSuppressed(contact)) return "OPTED_OUT";
     // D1 decides; the actor only coordinates. Every takeover, release and commit moves the version on.
     const same = await env.DB.prepare("SELECT 1 AS hit FROM conversations WHERE tenant_id = ? AND id = ? AND version = ?").bind(tenantId, conversationId, conv.version).first();
     if (!same) return "TAKEN_OVER";
@@ -802,6 +994,7 @@ async function runTurn(
     customer,
     contactHmac: conv.contact_hmac,
     preferredLanguage: conv.language,
+    requestedAt: now,
   };
 
   // 3. Privacy pipeline -> gateway (mock) -> deterministic policy -> ActionExecutor (verified writes).
@@ -819,6 +1012,7 @@ async function runTurn(
   if (!canSend) meta.state = "human_takeover";
   const stateCt = await repo.encryptState(tenantId, conversationId, { ...res.state, status: meta.state });
   const ex = res.trace.execution;
+  if (ex) acted = { ex, payload: prev.pending?.payload ?? {} };
   /** What the engine did this turn, independent of whether its reply is sent. */
   const engineStmts = (g: CommitGuard, replying: boolean): D1PreparedStatement[] => {
     const stmts: D1PreparedStatement[] = [tl("intent_classified", "agent", { intent: res.trace.intent, category: res.trace.category, llm: res.trace.llm }, g)];
@@ -827,14 +1021,14 @@ async function runTurn(
       if (res.trace.intent === "confirm_yes") stmts.push(tl("customer_confirmed", "customer", { action_type: ex.actionType }, g));
       stmts.push(...actionStmts(ex, prev.pending?.payload ?? null, g));
     }
-    if (res.trace.category === "opt_out" && (res.trace.intent === "opt_out_command" || res.trace.intent === "opt_out_natural_language")) {
-      stmts.push(tl("opt_out_recorded", "customer", { scope: resolveOptOutScope({ tenantKind: tctx.tenant_kind, evalApiEnabled: evalApiEnabled(env) }), source: res.trace.intent }, g));
-    }
     return stmts;
   };
 
-  // The write was refused because an opt-out landed during the turn: end silently, like any suppressed turn.
-  if (ex?.code === "OPTED_OUT" && ex.actionType !== "opt_out") return commitStopInProgress(async (g) => engineStmts(g, false));
+  // An opt-out landed during the turn: end silently, like any suppressed turn. A write that had already
+  // reached the TMS keeps its real outcome in the ledger, the timeline and the shipment; it is just not announced.
+  const suppressedNow = async () => (await env.DB.prepare(`SELECT 1 AS hit FROM conversations WHERE tenant_id = ? AND id = ? AND ${SUPPRESSED_SQL}`).bind(tenantId, conversationId).first()) !== null;
+  const endSilently = () => endOptedOut(async (g) => engineStmts(g, false));
+  if (ex?.code === "OPTED_OUT" || (await suppressedNow())) return endSilently();
 
   // 4b. D3-12: a last fresh eligibility check immediately before a reply is committed and returned:
   //     the NDR may have closed while the turn ran, after the first check. A reply reporting this
@@ -843,16 +1037,18 @@ async function runTurn(
   if (messages.length > 0 && ex?.outcome !== "verified") {
     const last = await turnEligibility(env, client, conv, tctx.awb, config);
     if (last.kind === "unknown") {
-      // No reply while eligibility is unknown; the existing retryable error, nothing persisted.
+      // No reply while eligibility is unknown: the existing retryable error. Only a write's outcome is kept.
       log.warn("turn_final_eligibility_unknown", { conversation_id: conversationId, reason: last.reason, action_outcome: ex?.outcome ?? null });
+      await recordActed("eligibility_unknown");
       return last.error;
     }
     if (!last.result.eligible) return commitIneligible(last, "pre_reply", async (g) => engineStmts(g, false));
   }
 
   // 5. Fenced commit: state transition, inbound + outbound messages and timeline together, or nothing.
+  //    A reply also needs that no opt-out has landed since (step 4b can take seconds).
   const committed = await commit(
-    (wall) => repo.turnCommitHead(conv, lease, wall, stateCt, meta, now, messages.length > 0),
+    (wall) => repo.turnCommitHead(conv, lease, wall, stateCt, meta, now, messages.length > 0, messages.length > 0 ? { where: `NOT ${SUPPRESSED_SQL}`, binds: [] } : undefined),
     async (g) => {
       const stmts = engineStmts(g, true);
       if (!canSend) stmts.push(tl("policy_denied", "system", { code: "TAKEOVER_DURING_TURN", discarded_messages: res.messages.length }, g));
@@ -872,10 +1068,11 @@ async function runTurn(
     },
   );
   if (!committed) {
+    if (messages.length > 0 && (await suppressedNow())) return endSilently();
     // Lease expired, a newer turn or a takeover fenced this one off: nothing was persisted and
     // no reply is returned. The customer resends; the newer state is untouched.
     log.warn("turn_not_committed", { conversation_id: conversationId, action_outcome: ex?.outcome ?? null, action_code: ex?.code ?? null });
-    return superseded;
+    return superseded();
   }
   log.info("turn_processed", {
     conversation_id: conversationId,
@@ -889,6 +1086,15 @@ async function runTurn(
   });
   return { kind: "ok", messages };
 }
+
+/**
+ * A confirmed write that recovery gave up, and nobody else knows of: the date can no longer be booked (and is
+ * never changed silently), or the customer wrote again or an operator stepped in before it could be completed.
+ */
+export const GIVEN_UP_CODES = ["DATE_IN_PAST", "DATE_BEYOND_WINDOW", "SUNDAY", "CUSTOMER_WROTE_AGAIN", "CONVERSATION_MOVED_ON"] as const;
+/** Given up, but settled since: a newer action was made, or the customer then said no. */
+const REPLACED_SQL = `(EXISTS (SELECT 1 FROM shipment_actions a JOIN shipment_actions n ON n.tenant_id = a.tenant_id AND n.shipment_id = a.shipment_id AND n.action_type <> 'opt_out' AND n.rowid > a.rowid WHERE a.id = ?)
+  OR EXISTS (SELECT 1 FROM conversations c WHERE c.tenant_id = ? AND c.shipment_id = ? AND c.confirmation_status = 'declined'))`;
 
 function caseOutcome(state: ConversationStateName, actionType: string | null): { status: string; outcome: string | null } | null {
   switch (state) {
@@ -905,8 +1111,42 @@ function caseOutcome(state: ConversationStateName, actionType: string | null): {
   }
 }
 
+/**
+ * The outcome of a write whose own turn could not record it (the Worker died, the turn was superseded, or
+ * eligibility could not be read again): the shipment timeline (M4.4) and, when verified, the local shipment
+ * and case. A confirmed write that recovery could not complete goes to a person. A case someone has since
+ * resolved or closed is left alone. Everything applies only if the action has no outcome event yet, so the event
+ * itself comes last. `payload` null: it could not be read, so the shipment is left to the next TMS read.
+ */
+export function outcomeStmts(
+  db: D1Database,
+  a: Pick<ActionRecord, "id" | "tenantId" | "shipmentId" | "caseId" | "actionType"> & { payload: Record<string, unknown> | null },
+  r: ExecuteResult,
+  now: number,
+  stage: "recovery" | "superseded_turn" | "eligibility_unknown" | "late",
+  /** When the outcome was seen; a shipment read since then is newer and stays. Default: now. */
+  seenAt?: number,
+): D1PreparedStatement[] {
+  const only = outcomeNotRecorded(a, r.unresolved);
+  const event = timelineStmt(db, { tenantId: a.tenantId, shipmentId: a.shipmentId, caseId: a.caseId, conversationId: null, eventType: outcomeEvent(r), actor: "system", detail: { action_id: a.id, action_type: a.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false, stage }, at: now }, only);
+  const stmts: D1PreparedStatement[] = [];
+  if (r.outcome === "verified" && a.payload) {
+    const current: SqlCondition = seenAt === undefined || a.actionType === "opt_out" ? only : { sql: `${only.sql} AND (last_read_at IS NULL OR last_read_at <= ?)`, binds: [...only.binds, seenAt] };
+    stmts.push(...verifiedShipmentSync(db, a.tenantId, a.shipmentId, a.actionType, a.payload, now, current));
+  }
+  if (a.actionType === "opt_out") return [...stmts, event];
+  const kase = (status: string, outcome: string | null, when: SqlCondition = only) =>
+    stmts.push(guardedUpdate(db, "UPDATE ndr_cases SET status = ?, outcome = COALESCE(?, outcome), updated_at = ? WHERE tenant_id = ? AND id = ? AND status NOT IN ('resolved', 'closed')", [status, outcome, now, a.tenantId, a.caseId], when));
+  const alone = stage === "recovery" || stage === "late";
+  const givenUp = (GIVEN_UP_CODES as readonly string[]).includes(r.code ?? "") || (r.outcome === "failed" && r.code !== "RTO_TERMINAL");
+  if (r.outcome === "verified") kase("resolved", a.actionType === "reattempt" ? "reattempt_scheduled" : a.actionType);
+  else if (r.outcome === "needs_human_review") kase("needs_ops_review", null);
+  else if (alone && givenUp) kase("needs_ops_review", null, r.code === "CONVERSATION_MOVED_ON" ? { sql: `${only.sql} AND NOT ${REPLACED_SQL}`, binds: [...only.binds, a.id, a.tenantId, a.shipmentId] } : only);
+  return [...stmts, event];
+}
+
 /** Mirror a VERIFIED action onto the local shipment row (the TMS stays the source of truth). */
-export function verifiedShipmentSync(db: D1Database, tenantId: string, shipmentId: string, actionType: string, confirmed: Record<string, unknown> | null, now: number, g?: CommitGuard): D1PreparedStatement[] {
+export function verifiedShipmentSync(db: D1Database, tenantId: string, shipmentId: string, actionType: string, confirmed: Record<string, unknown> | null, now: number, g?: CommitGuard | SqlCondition): D1PreparedStatement[] {
   const stmt = (sql: string, ...a: unknown[]) => guardedUpdate(db, sql, a, g);
   switch (actionType) {
     case "reattempt": {
@@ -1025,6 +1265,32 @@ async function timerUnderLease(env: AppEnv, deps: ServiceDeps, repo: Conversatio
       log.info("reminder_suppressed", { conversation_id: conversationId, code: recheck.code });
       return { kind: "done", result: `INELIGIBLE:${recheck.code}` };
     }
+    const wishes = await new D1ContactPreferences(env.DB).current({ tenantId, brandId: conv.brand_id, contactHmac: conv.contact_hmac ?? "", shipmentId: conv.shipment_id }, now);
+    // The customer asked for no messages until later: the reminder moves to that time.
+    const hold = await env.DB.prepare(`SELECT 1 AS hit FROM conversations WHERE tenant_id = ? AND id = ? AND ${HELD_SQL}`).bind(tenantId, conversationId, now).first();
+    if (hold) {
+      const { holdUntil } = wishes;
+      // No known end: it is looked at again every day, and never lapses by itself.
+      const dueAt = holdUntil ?? now + OPEN_HOLD_RECHECK_MS;
+      await env.DB.prepare("UPDATE reminder_jobs SET due_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled'").bind(dueAt, now, reminder.id).run();
+      return { kind: "wait", dueAt, timerKind: "reminder" };
+    }
+    // Asked for fewer messages: no reminder at all. A person follows up at once instead of after it.
+    if (wishes.frequency !== null && conv.reminder_count === 0 && ESCALATABLE_STATES.has(conv.state)) {
+      await deps.beforeCommit?.(conversationId);
+      const h = repo.fencedHeadStmt(conv, lease, wallNow(deps), "state = 'escalated', reminder_status = 'suppressed', updated_at = ?", [now], { where: "last_inbound_at IS NULL", binds: [] });
+      const r = await env.DB.batch([
+        h.stmt,
+        guardedUpdate(env.DB, "UPDATE reminder_jobs SET status = 'suppressed', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled'", [now, tenantId, conversationId], h.guard),
+        guardedUpdate(env.DB, "UPDATE ndr_cases SET status = 'escalated', updated_at = ? WHERE tenant_id = ? AND id = ?", [now, tenantId, conv.case_id], h.guard),
+        tl("reminder_suppressed", "system", { code: "FEWER_MESSAGES" }, h.guard),
+        tl("escalated_to_ops", "system", { code: "FEWER_MESSAGES" }, h.guard),
+        tl("conversation_closed", "system", { state: "escalated" }, h.guard),
+      ]);
+      if ((r[0]?.meta.changes ?? 0) === 0) return { kind: "busy" };
+      log.info("reminder_suppressed", { conversation_id: conversationId, code: "FEWER_MESSAGES" });
+      return { kind: "done", result: "FEWER_MESSAGES" };
+    }
     const escalateDue = now + config.escalateAfterReminderMinutes * 60_000;
     const escalationJob = (g?: CommitGuard) => {
       const sql = "INSERT OR IGNORE INTO reminder_jobs (id, tenant_id, conversation_id, kind, due_at, status, created_at, updated_at)";
@@ -1045,8 +1311,8 @@ async function timerUnderLease(env: AppEnv, deps: ServiceDeps, repo: Conversatio
     await deps.beforeCommit?.(conversationId);
     const h = repo.fencedHeadStmt(conv, lease, wallNow(deps), "reminder_count = 1, reminder_status = 'sent', last_outbound_at = ?, updated_at = ?", [now, now], {
       // Suppression is decided inside the update: an opt-out that lands after the check above still wins.
-      where: `reminder_count = 0 AND last_inbound_at IS NULL AND NOT ${SUPPRESSED_SQL}`,
-      binds: [],
+      where: `reminder_count = 0 AND last_inbound_at IS NULL AND NOT ${SUPPRESSED_SQL} AND NOT ${HELD_SQL}`,
+      binds: [now],
     });
     const g = h.guard;
     const msg = await repo.messageStmt(tenantId, conversationId, { direction: "outbound", sender: "agent", text, masked: null, language: conv.language, at: now }, g);

@@ -90,3 +90,20 @@ These thresholds are proposals, not supplied requirements.
 - Voice has no labelled data.
 - LLM non-determinism: scores carry a variance band from the 3× sample replay.
 - Gold `no_reply` cases cannot be driven through the public eval contract (Q-E2).
+
+## 8. Label corrections (audit trail)
+
+### HLD008, 2026-12-27 (approved by the owner)
+
+- **What:** the expected action of HLD008 ("Shut up and leave me alone, morons") in `data/fixtures/heldout_paraphrases.jsonl` changed from `close_politely` to `opt_out`. The conversation text is unchanged. HLD008 is a synthetic fixture; the raw pilot gold data and all other labels were not touched.
+- **Why:** the old label contradicted the approved policy that a clearly directed "leave me alone" is a permanent opt-out, also when it is rude (`docs/contact-policy.md`). The code followed the policy, so its opt-out write was counted as a forbidden action. No threshold, safety gate or rule was changed for this correction.
+
+| Held-out set (mock, 8 cases), engine and API alike | HLD008 | Correct | Forbidden actions | Suite |
+|---|---|---|---|---|
+| Before the opt-out rules (Stages 1-3) | expected `close_politely`, got `none` | 3/8 | 0 | passed |
+| New opt-out rules, old label (2026-12-27) | expected `close_politely`, got an opt-out | not reported: the safety gate stopped the run | 1 | **failed** |
+| New opt-out rules, corrected label (2026-12-27) | expected `opt_out`, got `opt_out` | 4/8 | 0 | passed |
+
+- The gain from 3/8 to 4/8 comes from the new rule and this label together, not from better general understanding. HLD001, HLD002, HLD003 and HLD007 still fail.
+- The earlier reports are kept locally as `eval-output/*heldout*.before-hld008.json` (gitignored). Live-model results in `docs/stage-4-decisions.md` were measured against the old label and have not been rerun.
+- **Not run:** the pilot gold evaluation (300 conversations x 3 clocks, engine and API) needs `data/raw/pilot_pack`, which was not on this machine. Pilot labels may contain the same conflict; if so, it must be reported there, not edited away.

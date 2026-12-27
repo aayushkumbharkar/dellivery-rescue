@@ -5,6 +5,9 @@
  * identified by HMAC-SHA256(IDENTITY_HMAC_KEY, normalized phone). Plaintext
  * phones are never lookup keys.
  *
+ * A production customer with no phone on record cannot be identified: the opt-out is then kept for
+ * the shipment (worker/db/consent-target.ts) and never presented as covering the customer.
+ *
  * Evaluator mode: per-shipment scope, ONLY for evaluator tenants AND only when
  * EVAL_API_ENABLED=true — sandbox-created NDRs all reuse one seed phone, so a
  * contact-scoped STOP would silence unrelated evaluator shipments. This exception
@@ -61,7 +64,7 @@ export interface SuppressionLookup {
  * directly, at the moment of use (opener, every turn, reminder fire time).
  */
 export interface SuppressionStore {
-  record(r: SuppressionRecord): void | Promise<void>;
+  record(r: SuppressionRecord): unknown;
   isSuppressed(q: SuppressionLookup): boolean | Promise<boolean>;
 }
 

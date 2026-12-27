@@ -260,6 +260,47 @@ describe("policy outcomes are single-turn and never write", () => {
   });
 });
 
+describe("a contact preference beside a pending booking", () => {
+  const BOOK = "Yes I want it. tomorrow morning works";
+  const types = () => r.tms.appliedWrites.map((w) => w.actionType);
+
+  it("'no, don't call me' cancels the booking: a later ok books nothing", async () => {
+    const { out, state } = await converse(r, ctx(), [BOOK, "no, don't call me", "ok"]);
+    expect(out[2]!.messages).toHaveLength(2); // the acknowledgement, then what to change
+    expect(state.pending).toBeNull();
+    expect(types()).toEqual([]);
+  });
+
+  it.each(["Don't call me", "yes, and don't call me", "Stop, don't call me"])("%j is acknowledged and the question is asked again, so the next yes answers the booking", async (text) => {
+    const first = await converse(r, ctx(), [BOOK, text]);
+    expect(types()).toEqual([]);
+    expect(first.out[2]!.messages).toHaveLength(2);
+    expect(first.out[2]!.messages[1]).toBe(first.out[1]!.messages[0]);
+    expect(first.state).toMatchObject({ status: "awaiting_confirmation" });
+    expect(r.suppression.count()).toBe(0);
+  });
+
+  it("several wishes are each acknowledged, and the rest of the message is handled", async () => {
+    const { out } = await converse(r, ctx(), ["Don't call me. Don't message me until 5 pm. Come tomorrow evening"]);
+    expect(out[1]!.messages).toHaveLength(3);
+    expect(out[1]!.messages[1]).toMatch(/5:00 PM/);
+    expect(out[1]!.messages[2]).toMatch(/evening/);
+  });
+
+  it("the acknowledgement names the time and speaks for this chat only", async () => {
+    const { out } = await converse(r, ctx(), ["Don't call me before 5 pm"]);
+    expect(out[1]!.messages[0]).toMatch(/from this chat before .*5:00 PM/);
+    expect(out[1]!.messages[0]).not.toMatch(/no phone calls/i);
+  });
+
+  it("an address that contains such words stays whole", async () => {
+    const { state } = await converse(r, ctx({ reasonCode: "ADDRESS_ISSUE" }), ["My address is wrong", "Flat 5 near bus stop ring road"]);
+    expect(state.status).not.toBe("opted_out");
+    expect(state.draftAddress.line1).toBe("Flat 5 near bus stop ring road");
+    expect(r.suppression.count()).toBe(0);
+  });
+});
+
 describe("opt-out", () => {
   it("standalone STOP -> confirms once in the conversation language, then sends nothing", async () => {
     const { out, state } = await converse(r, ctx({ preferredLanguage: "hi" }), ["STOP", "hello?", "STOP"]);

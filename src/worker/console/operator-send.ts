@@ -12,11 +12,12 @@ import { sanitizeDetail } from "../db/timeline";
 import type { ServiceDeps } from "../conversations/service";
 import { isBase64Key32, type AppEnv } from "../env";
 import { promisesForbiddenOffer } from "./output-guard";
+import { HELD_SQL } from "../db/d1-contact-preferences";
 import { SUPPRESSED_SQL } from "./takeover-rules";
 
 export type SendResult =
   | { ok: true; messageId: string }
-  | { ok: false; code: "CONVERSATION_NOT_FOUND" | "NOT_TAKEN_OVER" | "FORBIDDEN_PROMISE" | "OPTED_OUT" | "DUPLICATE_REQUEST" | "CONVERSATION_BUSY" | "CONFIG_INVALID" };
+  | { ok: false; code: "CONVERSATION_NOT_FOUND" | "NOT_TAKEN_OVER" | "FORBIDDEN_PROMISE" | "OPTED_OUT" | "CONTACT_HOLD" | "DUPLICATE_REQUEST" | "CONVERSATION_BUSY" | "CONFIG_INVALID" };
 
 const ACTION = "console.message_sent";
 
@@ -49,8 +50,8 @@ export async function operatorSend(env: AppEnv, deps: ServiceDeps, tenantId: str
     const now = deps.clock.now();
     const request = [tenantId, ACTION, conversationId, requestId];
     const head = repo.fencedHeadStmt(conv, lease, wall(), "last_outbound_at = ?, updated_at = ?", [now, now], {
-      where: `state = 'human_takeover' AND takeover_operator_id = ? AND NOT ${SUPPRESSED_SQL} AND ${UNUSED_REQUEST_SQL}`,
-      binds: [operatorId, ...request],
+      where: `state = 'human_takeover' AND takeover_operator_id = ? AND NOT ${SUPPRESSED_SQL} AND NOT ${HELD_SQL} AND ${UNUSED_REQUEST_SQL}`,
+      binds: [operatorId, now, ...request],
     });
     const msg = await repo.messageStmt(tenantId, conversationId, { direction: "outbound", sender: "operator", text, masked: null, language: detectLanguage(text), at: now }, head.guard);
     const guard = { sql: GUARD_SQL, binds: guardBinds(head.guard) };
@@ -67,8 +68,8 @@ export async function operatorSend(env: AppEnv, deps: ServiceDeps, tenantId: str
     // Refused by the head: name why, from current state. A concurrent twin may have stored it.
     const twin = await replay();
     if (twin) return twin;
-    const opted = await env.DB.prepare(`SELECT ${SUPPRESSED_SQL} AS hit FROM conversations WHERE tenant_id = ? AND id = ?`).bind(tenantId, conversationId).first<{ hit: number }>();
-    return { ok: false, code: opted?.hit ? "OPTED_OUT" : "NOT_TAKEN_OVER" };
+    const opted = await env.DB.prepare(`SELECT ${SUPPRESSED_SQL} AS hit, state = 'human_takeover' AND takeover_operator_id = ? AND ${HELD_SQL} AS held FROM conversations WHERE tenant_id = ? AND id = ?`).bind(operatorId, now, tenantId, conversationId).first<{ hit: number; held: number }>();
+    return { ok: false, code: opted?.hit ? "OPTED_OUT" : opted?.held ? "CONTACT_HOLD" : "NOT_TAKEN_OVER" };
   } finally {
     await repo.releaseLease(lease).catch(() => undefined);
   }

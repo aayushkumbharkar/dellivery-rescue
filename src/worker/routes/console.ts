@@ -8,6 +8,8 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { createLogger } from "../../domain/logging/logger";
 import { decryptField } from "../../domain/privacy/crypto";
+import { D1ContactPreferences } from "../db/d1-contact-preferences";
+import { D1SuppressionStore } from "../db/d1-suppression-store";
 import { isAddressReadback } from "../../domain/conversation/templates";
 import { istDate, isValidCalendarDate, systemClock } from "../../domain/time/ist";
 import { LanguageSchema } from "../../shared/contracts/domain";
@@ -52,6 +54,7 @@ const MESSAGES: Record<string, string> = {
   CONVERSATION_CLOSED: "This conversation is finished and cannot be taken over",
   CONVERSATION_BUSY: "The conversation is busy; try again",
   OPTED_OUT: "The customer has opted out; nothing more may be sent or booked",
+  CONTACT_HOLD: "The customer asked not to be messaged until later; wait for that time, or for the customer to say they can be messaged",
   RTO_VERIFIED: "The return to origin is verified; this shipment is closed",
   HELD_BY_ANOTHER_OPERATOR: "Another operator holds this conversation",
   NOT_TAKEN_OVER: "Take over the conversation first",
@@ -69,7 +72,7 @@ const MESSAGES: Record<string, string> = {
   TMS_UNAVAILABLE: "The TMS did not answer; nothing was sent. Try again",
   TMS_RATE_LIMITED: "The TMS request limit is reached; try again shortly",
   PROVIDER_UNAVAILABLE: "The language service is not configured; no chat was started",
-  NO_CONTACT_IDENTITY: "No phone identity is on record, so an opt-out cannot be recorded; nothing was changed",
+  OPT_OUT_NOT_RECORDED: "The opt-out could not be stored, so nothing was changed; try again now",
 };
 
 const fail = (c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 415 | 422 | 503, code: string, message?: string) =>
@@ -175,7 +178,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
 
   r.get("/cases/:caseId", async (c) => {
     const row = await getCase(c.env.DB, c.get("operator").tenantId, c.req.param("caseId"));
-    return row ? c.json(await caseView(c.env, c.get("operator"), row, true)) : fail(c, 404, "CASE_NOT_FOUND");
+    return row ? c.json(await caseView(c.env, c.get("operator"), row, true, depsFor().clock.now())) : fail(c, 404, "CASE_NOT_FOUND");
   });
 
   r.post("/cases/:caseId/reveal", async (c) => {
@@ -187,7 +190,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (!row) return fail(c, 404, "CASE_NOT_FOUND");
     // Audit first: if it cannot be recorded, nothing is revealed.
     await auditStmt(c.env.DB, { tenantId: op.tenantId, actorId: op.id, action: "console.pii_reveal", targetType: "case", targetId: row.id, detail: { reason: b.reason }, at: depsFor().clock.now() }).run();
-    return c.json(await caseView(c.env, op, row, false));
+    return c.json(await caseView(c.env, op, row, false, depsFor().clock.now()));
   });
 
   r.post("/cases/:caseId/actions", async (c) => {
@@ -195,9 +198,9 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (b instanceof Response) return b;
     const res = await operatorAction(c.env, depsFor(), c.get("operator"), c.req.param("caseId"), b.action, b.requestId);
     if (!res.ok) return fail(c, res.status, res.code);
-    const { outcome, actionType, code, actionId, reconciled, paymentLink } = res.result;
+    const { outcome, actionType, code, actionId, reconciled, paymentLink, unresolved } = res.result;
     log().info("console_action", { operator_id: c.get("operator").id, action_type: actionType, outcome, code: code ?? null });
-    return c.json({ outcome, actionType, code: code ?? null, actionId: actionId ?? null, reconciled: reconciled ?? false, paymentLink: paymentLink ?? null });
+    return c.json({ outcome, actionType, code: code ?? null, actionId: actionId ?? null, reconciled: reconciled ?? false, unresolved: unresolved ?? false, paymentLink: paymentLink ?? null });
   });
 
   r.post("/conversations/:id/takeover", async (c) => {
@@ -285,7 +288,7 @@ function collectsAddress(row: CaseDetailRow, conv: ConversationRow, addressActio
   );
 }
 
-async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: boolean) {
+async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: boolean, now: number) {
   const dataKey = env.DATA_ENCRYPTION_KEY!;
   const t = op.tenantId;
   const repo = new ConversationRepository(env.DB, dataKey);
@@ -362,6 +365,9 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
       codAmount: row.cod_amount,
       nextAttempt: row.next_attempt_date ? { date: row.next_attempt_date, slot: row.next_attempt_slot } : null,
       optedOut: !!row.opted_out,
+      // 'shipment': this shipment only, not the customer (no phone on record, or an evaluator tenant).
+      optOutScope: await new D1SuppressionStore(env.DB, systemClock).scopeOf({ tenantId: t, brandId: row.brand_id, contactHmac: row.phone_hmac ?? "", shipmentId: row.shipment_id }),
+      contact: await new D1ContactPreferences(env.DB).current({ tenantId: t, brandId: row.brand_id, contactHmac: row.phone_hmac ?? "", shipmentId: row.shipment_id }, now),
       rtoVerifiedAt: row.rto_verified_at,
       lastReadAt: row.last_read_at,
     },

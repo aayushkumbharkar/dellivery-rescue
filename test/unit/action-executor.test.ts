@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { ActionExecutor } from "../../src/domain/ledger/executor";
+import { ACTION_LEASE_MS, ActionExecutor } from "../../src/domain/ledger/executor";
 import { InMemoryActionLedger } from "../../src/domain/ledger/ledger";
 import { FakeClock } from "../../src/domain/time/ist";
 import { FakeTms } from "../support/fake-tms";
@@ -179,6 +179,124 @@ describe("Stage 2 ledger semantics", () => {
     expect(tms.requestLog.filter((x) => x.op === "write:reattempt")).toHaveLength(0);
   });
 
+  describe("an opt-out that lands while a write is running (owner policy 1)", () => {
+    const suppressed = new Set<string>();
+    const writes = () => tms.requestLog.filter((x) => x.op === "write:reattempt").length;
+    /** The opt-out is recorded while the TMS is handling write number `n`. */
+    const optOutDuringWrite = (n: number) => {
+      const real = tms.write.bind(tms);
+      let i = 0;
+      // After the last check before sending: the request is already on its way.
+      tms.write = (type, awb, body, key, beforeSend) =>
+        real(type, awb, body, key, async () => {
+          const code = (await beforeSend?.()) ?? null;
+          if (++i === n) suppressed.add("s1");
+          return code;
+        });
+    };
+    beforeEach(() => {
+      suppressed.clear();
+      ledger = new InMemoryActionLedger(() => suppressed.size > 0);
+      exec = new ActionExecutor(tms, ledger, clock);
+    });
+
+    it("recorded before the first write: nothing is sent", async () => {
+      suppressed.add("s1");
+      const r = await exec.execute(reattempt());
+      expect(r).toMatchObject({ outcome: "blocked", code: "OPTED_OUT" });
+      expect(ledger.peek(r.actionId!)!.status).toBe("cancelled");
+      expect(writes()).toBe(0);
+    });
+
+    /** The opt-out is recorded while attempt `n` waits for its rate slot. */
+    const optOutDuringWait = (n: number) => {
+      const real = tms.write.bind(tms);
+      let i = 0;
+      tms.write = async (...a: Parameters<typeof real>) => {
+        if (++i === n) suppressed.add("s1");
+        return real(...a);
+      };
+    };
+
+    it("recorded while the write waits for a rate slot: nothing is sent, and it is cancelled", async () => {
+      optOutDuringWait(1);
+      const r = await exec.execute(reattempt());
+      expect(r).toMatchObject({ outcome: "blocked", code: "OPTED_OUT" });
+      expect(ledger.peek(r.actionId!)).toMatchObject({ status: "cancelled", attemptsMeta: [{ n: 1, outcome: "not_sent", code: "OPTED_OUT" }] });
+      expect(writes()).toBe(0);
+    });
+
+    it("recorded while the retry of an ambiguous write waits: not re-sent, not called cancelled", async () => {
+      tms.injectWriteFault("timeout_before_apply");
+      optOutDuringWait(2);
+      const r = await exec.execute(reattempt());
+      expect(r).toMatchObject({ outcome: "deferred", code: "OPTED_OUT" });
+      expect(ledger.peek(r.actionId!)!.status).toBe("unknown");
+      expect(writes()).toBe(1);
+    });
+
+    it("the caller's own refusal is asked at the same moment; an ambiguous write then goes to a person", async () => {
+      let taken = false;
+      exec = new ActionExecutor(tms, ledger, clock, async () => (taken ? "TAKEN_OVER" : null));
+      taken = true;
+      expect(await exec.execute(reattempt())).toMatchObject({ outcome: "blocked", code: "TAKEN_OVER" });
+      expect(writes()).toBe(0);
+      taken = false;
+      tms.injectWriteFault("timeout_before_apply");
+      const real = tms.write.bind(tms);
+      tms.write = async (...a: Parameters<typeof real>) => {
+        const w = await real(...a);
+        taken = true;
+        return w;
+      };
+      expect(await exec.execute(reattempt())).toMatchObject({ outcome: "needs_human_review", code: "TAKEN_OVER" });
+      expect(writes()).toBe(1);
+    });
+
+    it("ambiguous write that landed: its real outcome is recorded, and nothing more is sent", async () => {
+      tms.injectWriteFault("timeout_after_apply");
+      optOutDuringWrite(1);
+      expect(await exec.execute(reattempt())).toMatchObject({ outcome: "verified", reconciled: true });
+      expect(writes()).toBe(1);
+    });
+
+    it("ambiguous write not seen yet: no retry, not called cancelled; recovery settles it after the lease", async () => {
+      tms.injectWriteFault("timeout_before_apply");
+      optOutDuringWrite(1);
+      const r = await exec.execute(reattempt());
+      expect(r).toMatchObject({ outcome: "deferred", code: "OPTED_OUT" });
+      expect(ledger.peek(r.actionId!)!.status).toBe("unknown");
+      clock.advance(ACTION_LEASE_MS + 1);
+      expect(await exec.recover(r.actionId!)).toMatchObject({ outcome: "blocked", code: "OPTED_OUT" });
+      expect(ledger.peek(r.actionId!)!.status).toBe("cancelled");
+      expect(writes()).toBe(1);
+    });
+
+    it("ambiguous write that lands late is recorded as verified, not as cancelled", async () => {
+      tms.injectWriteFault("timeout_before_apply");
+      optOutDuringWrite(1);
+      const r = await exec.execute(reattempt());
+      const a = ledger.peek(r.actionId!)!;
+      await tms.write("reattempt", "AWB1", a.payload, a.idempotencyKey); // the delayed request arrives
+      const sent = writes();
+      clock.advance(ACTION_LEASE_MS + 1);
+      expect(await exec.recover(r.actionId!)).toMatchObject({ outcome: "verified", reconciled: true });
+      expect(writes()).toBe(sent);
+    });
+
+    it("a rate-limited (definitely not applied) write is not retried either", async () => {
+      tms.injectWriteFault("rate_limited");
+      optOutDuringWrite(1);
+      expect(await exec.execute(reattempt())).toMatchObject({ outcome: "blocked", code: "OPTED_OUT" });
+      expect(writes()).toBe(1);
+    });
+
+    it("the opt-out itself is still written", async () => {
+      suppressed.add("s1");
+      expect((await exec.execute({ ...base, actionType: "opt_out", payload: {} })).outcome).toBe("verified");
+    });
+  });
+
   it("two workers recovering the same stale action: only one claims it", async () => {
     const claimed = await ledger.create({
       ...base, actionType: "rto", idempotencyKey: "dr1-race", payloadHash: "c".repeat(64), actionVersion: 1,
@@ -201,9 +319,9 @@ describe("Stage 2 ledger semantics", () => {
     expect(tms.requestLog.filter((x) => x.op.startsWith("write"))).toHaveLength(0);
   });
 
-  it("an opted-out shipment still accepts an operator-initiated RTO", async () => {
+  it("an opted-out shipment refuses an operator-initiated write too (owner policy 1)", async () => {
     await exec.execute({ ...base, actionType: "opt_out", payload: {} });
-    expect((await exec.execute({ ...base, actionType: "rto", createdBy: "operator", payload: { reason: "Ops decision" } })).outcome).toBe("verified");
+    expect((await exec.execute({ ...base, actionType: "rto", createdBy: "operator", payload: { reason: "Ops decision" } }))).toMatchObject({ outcome: "blocked", code: "OPTED_OUT" });
   });
 
   it("opt-out can still be recorded after a verified RTO", async () => {

@@ -31,7 +31,7 @@ export interface Conversation {
 }
 export interface CaseView {
   case: { id: string; awb: string; brand: string; reason: string; status: string; outcome: string | null; attemptNo: number; attemptedAt: string; eligibilityCode: string | null };
-  shipment: { status: string; paymentMode: string | null; codAmount: number | null; nextAttempt: { date: string; slot: string } | null; optedOut: boolean; lastReadAt: number | null };
+  shipment: { status: string; paymentMode: string | null; codAmount: number | null; nextAttempt: { date: string; slot: string } | null; optedOut: boolean; optOutScope: "contact" | "shipment" | null; contact: { noCalls: boolean; noCallsUntil: number | null; held: boolean; holdUntil: number | null; noChannels: string[]; frequency: "unclear" | "daily" | "weekly" | "important_only" | null }; lastReadAt: number | null };
   customer: { masked: boolean; name: string | null; phone: string | null; address: { line1: string | null; landmark: string | null; city: string | null; pincode: string | null } | null };
   conversations: Conversation[];
   actions: { id: string; actionType: string; status: string; createdBy: string; attempts: number; errorCode: string | null; reviewReason: string | null; date: string | null; slot: string | null; createdAt: number }[];

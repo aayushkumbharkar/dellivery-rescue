@@ -238,6 +238,23 @@ describe("HttpTmsClient: normalization and fail-closed parsing", () => {
     expect(await client.write("reattempt", "DLVS0000001", {}, "k1")).toMatchObject({ kind: "uncertain", reason: "invalid_response" });
   });
 
+  it("write: beforeSend runs after the rate slot is granted and stops the request", async () => {
+    const order: string[] = [];
+    let refuse: string | null = "OPTED_OUT";
+    const c = new HttpTmsClient({
+      baseUrl: "https://tms.fake.invalid",
+      apiKey: "sk_test_FAKE",
+      gate: { acquire: async () => (order.push("slot"), { waitMs: 9_000 }), pause: async () => undefined } as never,
+      fetch: (async () => (order.push("fetch"), new Response("{}", { status: 500 }))) as unknown as typeof fetch,
+    });
+    const write = () => c.write("reattempt", "DLVS0000001", {}, "k1", async () => (order.push("check"), refuse));
+    expect(await write()).toMatchObject({ kind: "not_sent", code: "OPTED_OUT" });
+    expect(order).toEqual(["slot", "check"]);
+    refuse = null;
+    expect(await write()).toMatchObject({ kind: "uncertain" });
+    expect(order).toEqual(["slot", "check", "slot", "check", "fetch"]);
+  });
+
   it("write: Idempotent-Replay header -> replayed=true", async () => {
     const { client } = setup([() => json(200, WRITE_RESP, { "Idempotent-Replay": "true" }), ok(WRITE_RESP)]);
     expect(await client.write("reattempt", "DLVS0000001", {}, "k1")).toMatchObject({ kind: "ok", replayed: true });

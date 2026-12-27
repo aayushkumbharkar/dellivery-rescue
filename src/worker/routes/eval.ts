@@ -25,7 +25,7 @@ import {
 import { evalTenantId } from "../config/tenants";
 import { ensureTenant, TenantConfigError } from "../tms/client-factory";
 import { handleMessage, MAX_MESSAGE_CHARS, startConversation, type ServiceDeps, type ServiceError } from "../conversations/service";
-import { CONVERSATION_ID_RE } from "../db/conversation-repo";
+import { CONVERSATION_ID_RE, ConversationRepository } from "../db/conversation-repo";
 import { configProblems, evalApiEnabled, type AppEnv } from "../env";
 
 const MESSAGES: Record<string, string> = {
@@ -43,6 +43,8 @@ const MESSAGES: Record<string, string> = {
   CONVERSATION_NOT_FOUND: "Conversation not found",
   CONVERSATION_BUSY: "Another message for this conversation is still being processed",
   TURN_SUPERSEDED: "The conversation changed while this message was processed; nothing was recorded, please resend",
+  OPT_OUT_SAVED: "The opt-out is stored and in force; the conversation is busy, so its confirmation comes with the next message",
+  OPT_OUT_NOT_RECORDED: "The opt-out could not be stored; please resend",
   CONVERSATION_STATE_UNAVAILABLE: "The conversation cannot be continued",
   MESSAGE_TOO_LONG: `Message text exceeds ${MAX_MESSAGE_CHARS} characters`,
 };
@@ -103,6 +105,8 @@ export function evalRoutes(overrides: Partial<ServiceDeps> = {}) {
     const id = c.req.param("id");
     if (!CONVERSATION_ID_RE.test(id)) return c.json(errorBody("CONVERSATION_NOT_FOUND"), 404);
     const parsed = PostMessageRequestSchema.safeParse(await readJson(c.req.raw));
+    // The customer wrote, although the message is refused here (service: customer_wrote_at).
+    if (!parsed.success || parsed.data.text.length > MAX_MESSAGE_CHARS) await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).customerWrote(evalTenantId(c.env)!, id, depsFor().clock.now());
     if (!parsed.success) return c.json(badRequest(parsed.error.issues.map((i) => i.path.join("."))), 400);
     if (parsed.data.text.length > MAX_MESSAGE_CHARS) return c.json(errorBody("MESSAGE_TOO_LONG"), 400);
     const res = await handleMessage(c.env, depsFor(), evalTenantId(c.env)!, id, parsed.data.text);

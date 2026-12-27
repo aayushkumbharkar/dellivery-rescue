@@ -10,6 +10,7 @@ import { ensureTenant } from "../../src/worker/tms/client-factory";
 import type { TmsNdrEvent } from "../../src/shared/contracts/tms";
 import { post, WED_10_IST } from "./support/eval-rig";
 import { consoleRig } from "./support/console-rig";
+import { BODY, productionRig, stale } from "./support/recovery-rig";
 
 type Rig = Awaited<ReturnType<typeof consoleRig>>;
 type Case = Awaited<ReturnType<Rig["opened"]>>;
@@ -103,7 +104,7 @@ describe("opt-out always holds", () => {
     await take(r, c.id);
     r.api.tms.shipments.get(c.n.awb)!.opted_out = true;
     const res = await act(r, c.caseId, reattempt);
-    expect([res.body.outcome, res.body.code]).toEqual(["failed", "OPTED_OUT"]);
+    expect([res.body.outcome, res.body.code]).toEqual(["blocked", "OPTED_OUT"]);
     expect(r.api.requests.filter((q) => q.method === "POST")).toEqual([]); // refused by us, not by the TMS
     expect(r.api.writes(c.n.awb)).toEqual([]);
   });
@@ -234,30 +235,6 @@ describe("operator actions belong to the live case", () => {
 });
 
 describe("recovery of an interrupted write", () => {
-  const BODY = { date: "2026-12-24", slot: "evening", note: "x" };
-  async function productionRig() {
-    const tenant = `tnt_rec_${crypto.randomUUID().slice(0, 8)}`;
-    await ensureTenant(env.DB, tenant, "production", "Synthetic", WED_10_IST, "TMS_TENANT_ID");
-    const r = await consoleRig({ tenant, kind: "production", role: "ops_lead" });
-    await env.DB.prepare("UPDATE shipment_actions SET lease_until = NULL WHERE lease_until IS NOT NULL").run(); // other suites' rows
-    const cron = (fetchHook: typeof fetch = r.api.fetch) => runScheduled({ ...r.e, TMS_API_KEY: r.key, TMS_TENANT_ID: tenant }, r.clock, { fetch: fetchHook, sleep: async () => undefined });
-    const added = async () => {
-      const n = r.api.addNdr(r.ndr());
-      await new NdrIngestor(env.DB, { dataKeyB64: r.e.DATA_ENCRYPTION_KEY!, identityHmacKeyB64: r.e.IDENTITY_HMAC_KEY! }).ingest(tenant, [n], "poll", "open", r.clock.now());
-      const k = await one<{ id: string; shipment_id: string }>("SELECT id, shipment_id FROM ndr_cases WHERE tenant_id = ? AND ndr_id = ?", tenant, n.ndr_id);
-      return { awb: n.awb, caseId: k.id, shipmentId: k.shipment_id };
-    };
-    return { ...r, cron, added };
-  }
-  /** The Worker died mid-write: the ledger row is still in flight and its lease expired `ago` ms ago. */
-  async function stale(tenant: string, k: { awb: string; caseId: string; shipmentId: string }, now: number, ago = MIN): Promise<string> {
-    const id = `act_stale_${crypto.randomUUID()}`;
-    await env.DB.prepare(
-      `INSERT INTO shipment_actions (id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash, payload_ct, status, attempts, created_by, created_at, updated_at, lease_until)
-       VALUES (?1, ?2, ?3, ?4, ?5, 'reattempt', 1, 'dr1-' || ?1, ?6, ?7, 'in_flight', 1, 'agent', ?8, ?8, ?8)`,
-    ).bind(id, tenant, k.shipmentId, k.caseId, k.awb, "b".repeat(64), await encryptField(env.DATA_ENCRYPTION_KEY!, JSON.stringify(BODY), `shipment_action:v1:${tenant}:${id}`), now - ago).run();
-    return id;
-  }
   const status = async (id: string) => one<{ status: string; code: string | null }>("SELECT status, last_error_code AS code FROM shipment_actions WHERE id = ?", id);
 
   it("puts the outcome on the timeline and updates the case and shipment", async () => {
@@ -297,6 +274,7 @@ describe("recovery of an interrupted write", () => {
       return r.api.fetch(input, init);
     }) as typeof fetch;
     await r.cron(hook);
+    await r.cron(hook); // one row a run
     expect((await status(second)).status).toBe("verified");
   });
 

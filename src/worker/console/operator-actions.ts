@@ -5,24 +5,24 @@
  *
  * Stricter than the agent path where a person is involved:
  *  - the agent must first be taken off a live conversation (opt-out excepted);
- *  - no recovery write after an opt-out (CLAUDE.md invariant 3), re-checked at the moment of writing;
+ *  - no recovery write after an opt-out (CLAUDE.md invariant 3), re-checked by the executor at the moment of writing;
  *  - RTO needs an explicit confirmation;
  *  - no operator free text reaches the TMS note / reason fields.
  */
 import { z } from "zod";
-import { ActionExecutor, type ExecuteResult } from "../../domain/ledger/executor";
-import { resolveOptOutScope } from "../../domain/optout/scope";
+import { ActionExecutor, outcomeEvent, type ExecuteResult } from "../../domain/ledger/executor";
 import { encryptField, hmacSha256Hex } from "../../domain/privacy/crypto";
 import { SlotSchema } from "../../shared/contracts/tms";
-import type { TmsPort } from "../../tms/port";
 import { loadActiveBrandConfig } from "../db/brand-config-repo";
 import { auditByRequest, auditStmt, getCase, UNUSED_REQUEST_SQL, type CaseDetailRow } from "../db/console-repo";
+import type { SqlCondition } from "../db/commit-guard";
+import { consentTarget, type ConsentTarget } from "../db/consent-target";
 import { ConversationRepository } from "../db/conversation-repo";
 import { D1ActionLedger } from "../db/d1-action-ledger";
 import { D1SuppressionStore } from "../db/d1-suppression-store";
-import { timelineStmt } from "../db/timeline";
-import type { ServiceDeps } from "../conversations/service";
-import { evalApiEnabled, isBase64Key32, type AppEnv } from "../env";
+import { outcomeNotRecorded, timelineStmt } from "../db/timeline";
+import { verifiedShipmentSync, type ServiceDeps } from "../conversations/service";
+import { isBase64Key32, type AppEnv } from "../env";
 import { credentialStore, tmsClientForKey } from "../tms/client-factory";
 import type { Operator } from "./auth";
 
@@ -64,6 +64,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
   const fail = (status: 404 | 409 | 422 | 503, code: string): ActionResponse => ({ ok: false, status, code });
   if (!isBase64Key32(env.DATA_ENCRYPTION_KEY)) return fail(503, "CONFIG_INVALID");
   const tenantId = op.tenantId;
+  const requestedAt = deps.clock.now();
   const c = await getCase(env.DB, tenantId, caseId);
   if (!c) return fail(404, "CASE_NOT_FOUND");
   // A repeated request id replays the stored outcome: same operator and same action only. The
@@ -79,20 +80,24 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
   const conv = await repo.latestForCase(tenantId, caseId);
   const isOptOut = action.type === "opt_out";
   const contactHmac = conv?.contact_hmac ?? c.phone_hmac ?? "";
-  // M6.4: an opt-out must hold even if the TMS call fails, so it has to be recordable locally first.
-  if (isOptOut && !contactHmac && resolveOptOutScope({ tenantKind: op.tenantKind, evalApiEnabled: evalApiEnabled(env) }) === "contact") return fail(422, "NO_CONTACT_IDENTITY");
   const suppression = new D1SuppressionStore(env.DB, deps.clock);
   const suppressed = async () =>
     (await suppression.isSuppressed({ tenantId, brandId: c.brand_id, contactHmac, shipmentId: c.shipment_id })) ||
     (await new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!).localState(tenantId, c.shipment_id)).verifiedOptOut;
 
+  /** Also asked at the moment of sending: the chat may have been released or handed over since. */
+  const heldElsewhere = async (): Promise<"TAKEOVER_REQUIRED" | "HELD_BY_ANOTHER_OPERATOR" | null> => {
+    const chats = (await env.DB.prepare("SELECT state, takeover_operator_id AS holder FROM conversations WHERE tenant_id = ? AND shipment_id = ?").bind(tenantId, c.shipment_id).all<{ state: string; holder: string | null }>()).results;
+    if (chats.some((v) => AGENT_STATES.has(v.state))) return "TAKEOVER_REQUIRED";
+    return chats.some((v) => v.state === "human_takeover" && v.holder !== op.id) ? "HELD_BY_ANOTHER_OPERATOR" : null;
+  };
+
   if (!isOptOut) {
     // The write is on the shipment, so every case of it counts, not just the one on screen.
     const newer = await env.DB.prepare("SELECT 1 AS hit FROM ndr_cases WHERE tenant_id = ? AND shipment_id = ? AND attempt_no > ? LIMIT 1").bind(tenantId, c.shipment_id, c.attempt_no).first();
     if (newer) return fail(409, "CASE_SUPERSEDED");
-    const chats = (await env.DB.prepare("SELECT state, takeover_operator_id AS holder FROM conversations WHERE tenant_id = ? AND shipment_id = ?").bind(tenantId, c.shipment_id).all<{ state: string; holder: string | null }>()).results;
-    if (chats.some((v) => AGENT_STATES.has(v.state))) return fail(409, "TAKEOVER_REQUIRED");
-    if (chats.some((v) => v.state === "human_takeover" && v.holder !== op.id)) return fail(409, "HELD_BY_ANOTHER_OPERATOR");
+    const busy = await heldElsewhere();
+    if (busy) return fail(409, busy);
     if (c.opted_out || conv?.state === "opted_out" || (await suppressed())) return fail(409, "OPTED_OUT");
     const config = await loadActiveBrandConfig(env.DB, tenantId, c.brand_id);
     if (!config.enabledActions[action.type]) return fail(422, "ACTION_DISABLED");
@@ -110,6 +115,19 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     if (!svc.value.valid || !svc.value.serviceable) return fail(422, "NOT_SERVICEABLE");
   }
 
+  // M6.4: an opt-out must hold even if everything after it fails, so it is stored before the request id
+  // is used up (storing it twice is harmless).
+  let target: ConsentTarget | null = null;
+  if (isOptOut) {
+    try {
+      target = await consentTarget(env, tenantId, c.shipment_id, contactHmac || null);
+      if (target) await suppression.record({ ...target, source: "operator" });
+    } catch {
+      target = null;
+    }
+    if (!target) return fail(503, "OPT_OUT_NOT_RECORDED");
+  }
+
   // Claim the request id: a double click or a retried request executes once.
   const claim = await auditStmt(
     env.DB,
@@ -118,25 +136,23 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
   ).run();
   if ((claim.meta.changes ?? 0) === 0) return fail(409, "DUPLICATE_REQUEST");
 
-  const tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>) =>
-    timelineStmt(env.DB, { tenantId, shipmentId: c.shipment_id, caseId, conversationId: conv?.id ?? null, eventType, actor: "operator", detail, at: deps.clock.now() });
+  const tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>, only?: SqlCondition) =>
+    timelineStmt(env.DB, { tenantId, shipmentId: c.shipment_id, caseId, conversationId: conv?.id ?? null, eventType, actor: "operator", detail, at: deps.clock.now() }, only);
 
-  if (isOptOut) await recordOptOut(env, deps, op, c, conv?.id ?? null, contactHmac, tl);
+  if (target) await endLiveChats(env, deps, op, c, conv?.id ?? null, target.scope, tl);
   if (!client) return fail(503, "OPT_OUT_LOCAL_ONLY");
 
-  // The TMS does not enforce its own opt-out flag, and it can be newer than our copy.
-  let tmsOptedOut = false;
-  const port: TmsPort = {
-    getShipment: async (awb) => {
-      const s = await client.getShipment(awb);
-      if (s.kind === "ok") tmsOptedOut = s.value.opted_out;
-      return s;
-    },
-    getPincode: (pin) => client.getPincode(pin),
-    // A STOP that lands after the check above still wins over a recovery write.
-    write: async (type, awb, body, idem) => (type !== "opt_out" && (tmsOptedOut || (await suppressed())) ? { kind: "rejected", status: 409, code: "OPTED_OUT" } : client.write(type, awb, body, idem)),
-  };
-  const result = await new ActionExecutor(port, new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!), deps.clock).execute({
+  // The executor refuses on the TMS's own opt-out flag and checks for an opt-out again before every write.
+  const executor = new ActionExecutor(client, new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!), deps.clock, heldElsewhere);
+  // An earlier write left for a person would block this one: the operator is that person, a fresh read the evidence.
+  for (const { action: a, result: r } of isOptOut ? [] : await executor.settleReviewed(tenantId, c.shipment_id)) {
+    await env.DB.batch([
+      ...(r.outcome === "verified" ? verifiedShipmentSync(env.DB, tenantId, c.shipment_id, a.actionType, a.payload, deps.clock.now()) : []),
+      ...(r.outcome === "verified" ? [env.DB.prepare("UPDATE ndr_cases SET status = 'resolved', outcome = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND status = 'needs_ops_review'").bind(a.actionType === "reattempt" ? "reattempt_scheduled" : a.actionType, deps.clock.now(), tenantId, a.caseId)] : []),
+      tl(outcomeEvent(r), { action_id: a.id, action_type: a.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: true, stage: "review" }),
+    ]);
+  }
+  const result = await executor.execute({
     tenantId,
     shipmentId: c.shipment_id,
     awb: c.awb,
@@ -144,6 +160,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     actionType: action.type,
     payload: payloadOf(action),
     createdBy: "operator",
+    requestedAt,
   });
   const completed = auditStmt(env.DB, {
     tenantId,
@@ -151,7 +168,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     action: COMPLETED,
     targetType: "case",
     targetId: caseId,
-    detail: { request_id: requestId, action_type: result.actionType, outcome: result.outcome, code: result.code ?? null, action_id: result.actionId ?? null, reconciled: result.reconciled ?? false },
+    detail: { request_id: requestId, action_type: result.actionType, outcome: result.outcome, code: result.code ?? null, action_id: result.actionId ?? null, reconciled: result.reconciled ?? false, unresolved: result.unresolved ?? false },
     at: deps.clock.now(),
   });
   await recordResult(env, deps, tenantId, c, action, result, tl, completed);
@@ -164,18 +181,16 @@ function storedResult(d: Record<string, unknown>): ExecuteResult {
     outcome: d.outcome as ExecuteResult["outcome"],
     actionType: d.action_type as ExecuteResult["actionType"],
     reconciled: d.reconciled === true,
+    ...(d.unresolved === true ? { unresolved: true as const } : {}),
     ...(typeof d.code === "string" ? { code: d.code } : {}),
     ...(typeof d.action_id === "string" ? { actionId: d.action_id } : {}),
   };
 }
 
-type Tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>) => D1PreparedStatement;
+type Tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>, only?: SqlCondition) => D1PreparedStatement;
 
-/** Local suppression FIRST (M6.4); it holds even if the TMS call then fails. Live conversations end. */
-async function recordOptOut(env: AppEnv, deps: ServiceDeps, op: Operator, c: CaseDetailRow, conversationId: string | null, contactHmac: string, tl: Tl): Promise<void> {
-  const scope = resolveOptOutScope({ tenantKind: op.tenantKind, evalApiEnabled: evalApiEnabled(env) });
-  // operatorAction has already refused a contact scope with no contact identity.
-  await new D1SuppressionStore(env.DB, deps.clock).record({ tenantId: op.tenantId, brandId: c.brand_id, scope, contactHmac, shipmentId: c.shipment_id, source: "operator" });
+/** After the opt-out is stored: live conversations of the shipment end, even if the TMS call then fails. */
+async function endLiveChats(env: AppEnv, deps: ServiceDeps, op: Operator, c: CaseDetailRow, conversationId: string | null, scope: ConsentTarget["scope"], tl: Tl): Promise<void> {
   const now = deps.clock.now();
   await env.DB.batch([
     env.DB.prepare(
@@ -196,8 +211,7 @@ async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c:
     return;
   }
   const now = deps.clock.now();
-  const eventType = r.outcome === "verified" ? "action_verified" : r.outcome === "needs_human_review" ? "action_needs_human_review" : r.outcome === "failed" ? "action_failed" : "policy_denied";
-  const stmts = [completed, tl(eventType, { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false })];
+  const stmts = [completed, tl(outcomeEvent(r), { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false }, r.actionId ? outcomeNotRecorded({ id: r.actionId, tenantId, shipmentId: c.shipment_id }, r.unresolved) : undefined)];
   const run = (sql: string, ...b: unknown[]) => stmts.push(env.DB.prepare(sql).bind(...b));
   if (r.outcome === "verified") {
     const ship = (set: string, ...b: unknown[]) => run(`UPDATE shipments SET ${set}, updated_at = ? WHERE tenant_id = ? AND id = ?`, ...b, now, tenantId, c.shipment_id);

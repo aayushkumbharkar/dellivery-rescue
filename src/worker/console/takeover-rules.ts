@@ -4,6 +4,7 @@
  * statement as the change: a STOP, an RTO or a closing turn that commits first wins.
  */
 import type { ConversationRow } from "../db/conversation-repo";
+import { OPT_OUT_COVERS_SQL } from "../db/d1-suppression-store";
 
 export type TakeoverBlocker =
   | "CONVERSATION_NOT_FOUND"
@@ -16,9 +17,7 @@ export type TakeoverBlocker =
 export const TAKEABLE_STATES = ["opened", "awaiting_reply", "collecting_fields", "awaiting_confirmation", "executing", "escalated", "needs_ops_review"] as const;
 const CLOSING_CODES = ["NDR_CLOSED", "SHIPMENT_RTO", "SHIPMENT_OPTED_OUT", "OPTED_OUT"];
 
-export const SUPPRESSED_SQL = `(EXISTS (SELECT 1 FROM customer_opt_outs o WHERE o.tenant_id = conversations.tenant_id
-      AND ((o.scope = 'contact' AND o.brand_id = conversations.brand_id AND o.contact_hmac = conversations.contact_hmac)
-        OR (o.scope = 'shipment' AND o.shipment_id = conversations.shipment_id)))
+export const SUPPRESSED_SQL = `(EXISTS (SELECT 1 FROM customer_opt_outs o WHERE ${OPT_OUT_COVERS_SQL})
   OR EXISTS (SELECT 1 FROM shipments s WHERE s.tenant_id = conversations.tenant_id AND s.id = conversations.shipment_id AND s.opted_out = 1)
   OR EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = conversations.tenant_id AND a.shipment_id = conversations.shipment_id AND a.action_type = 'opt_out' AND a.status = 'verified'))`;
 

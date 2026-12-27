@@ -438,23 +438,24 @@ describe("STOP is honoured whatever the shipment eligibility", () => {
   const optOutWrites = (r: Rig) => r.api.writes().filter((w) => w.actionType === "opt_out");
   const outbound = async (r: Rig, id: string) => (await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "outbound").length;
 
-  it("STOP on a closed case (evaluator: per-shipment scope): opt-out recorded and written to the TMS, no reply, case stays closed", async () => {
+  // Owner decision B of 2026-12-27: a STOP in a closed or finished chat is confirmed once and makes no TMS call.
+  const CONFIRMATION = expect.stringMatching(/unsubscribed/i);
+  it("STOP on a closed case (evaluator: per-shipment scope): opt-out recorded, confirmed once, no TMS write, case stays closed", async () => {
     const r = rig();
     const { n, id } = await opened(r);
     closeByRto(r, n.awb);
     const providerCalls = r.spy.requests.length;
-    expect(await r.say(id, "  stop ")).toEqual({ status: 200, body: { messages: [] } }); // trimmed, case-insensitive
+    expect((await r.say(id, "  stop ")).body.messages).toEqual([expect.objectContaining({ text: CONFIRMATION })]); // trimmed, case-insensitive
+    expect((await r.say(id, "STOP")).body.messages).toEqual([]);
     expect(r.spy.requests.length).toBe(providerCalls);
-    expect(optOutWrites(r)).toHaveLength(1);
-    expect(r.api.writes()).toHaveLength(1); // no recovery action
-    expect(r.api.tms.shipments.get(n.awb)!.opted_out).toBe(true);
+    expect(r.api.writes()).toHaveLength(0);
     expect(await optOuts(r, id)).toEqual([expect.objectContaining({ scope: "shipment" })]);
     expect(await conv(r, id)).toMatchObject({ state: "ineligible", eligibility_code: "NDR_CLOSED" });
     expect(await count(r, id, "opt_out_recorded")).toBe(1);
-    expect(await count(r, id, "action_verified")).toBe(1);
+    expect(await count(r, id, "action_verified")).toBe(0);
     expect(await count(r, id, "conversation_closed")).toBe(1);
-    expect(await outbound(r, id)).toBe(1);
-    await expectInboundRecordedSilently(r, id, "  stop ");
+    expect(await outbound(r, id)).toBe(2); // opener, the one confirmation
+    expect((await repo().listMessages(r.tenant, id)).filter((m) => m.direction === "inbound").map((m) => m.text)).toEqual(["  stop ", "STOP"]);
   });
 
   it("STOP after the conversation was already silenced as closed (production scope: tenant + brand + contact HMAC)", async () => {
@@ -463,31 +464,32 @@ describe("STOP is honoured whatever the shipment eligibility", () => {
     closeByRto(r, n.awb);
     expect((await r.say(id, "where is my parcel")).body.messages).toEqual([]); // now ineligible
     const prod = { ...r.e, EVAL_API_ENABLED: "false" } as typeof r.e;
+    expect(await handleMessage(prod, r.deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [CONFIRMATION] });
     expect(await handleMessage(prod, r.deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [] });
     const rows = await optOuts(r, id);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ scope: "contact", shipment_id: null });
     expect(rows[0]!.contact_hmac).toMatch(/^[0-9a-f]{64}$/);
-    expect(optOutWrites(r)).toHaveLength(1);
+    expect(r.api.writes()).toHaveLength(0);
     expect(await conv(r, id)).toMatchObject({ state: "ineligible" });
     expect(await count(r, id, "opt_out_recorded")).toBe(1);
   });
 
-  it("STOP on an already-finished conversation (verified booking): recorded and written, no reply, outcome kept", async () => {
+  it("STOP on an already-finished conversation (verified booking): recorded and confirmed once, no TMS write, outcome kept", async () => {
     const r = rig();
     const { n, id } = await opened(r);
     await r.say(id, "tomorrow evening please");
     expect((await r.say(id, "Yes, correct")).body.messages[0]!.text).toMatch(/^Done/);
     const providerCalls = r.spy.requests.length;
+    expect((await r.say(id, "STOP")).body.messages).toEqual([expect.objectContaining({ text: CONFIRMATION })]);
     expect(await r.say(id, "STOP")).toEqual({ status: 200, body: { messages: [] } });
     expect(r.spy.requests.length).toBe(providerCalls);
-    expect(optOutWrites(r)).toHaveLength(1);
-    expect(r.api.writes().map((w) => w.actionType)).toEqual(["reattempt", "opt_out"]);
+    expect(r.api.writes().map((w) => w.actionType)).toEqual(["reattempt"]);
     expect(await optOuts(r, id)).toHaveLength(1);
     expect(await conv(r, id)).toMatchObject({ state: "verified_closed" });
     expect(await caseRow(r, id)).toMatchObject({ status: "resolved" });
     expect(await count(r, id, "opt_out_recorded")).toBe(1);
-    expect(await outbound(r, id)).toBe(3); // opener, readback, Done: nothing after STOP
+    expect(await outbound(r, id)).toBe(4); // opener, readback, Done, the one confirmation
     // The handoff text is never sent for STOP; a later ordinary message follows the closed-case rule.
     expect(r.api.ndrs.get(n.awb)!.status).toBe("closed");
   });
@@ -546,7 +548,7 @@ describe("STOP is honoured whatever the shipment eligibility", () => {
         return r.api.fetch(input, init);
       },
     };
-    expect(await handleMessage(r.e, deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [] }); // eligibility unknown: no reply
+    expect(await handleMessage(r.e, deps, r.tenant, id, "STOP")).toEqual({ kind: "ok", messages: [expect.stringMatching(/unsubscribed/i)] }); // owner decision: confirmed once, outage or not
     expect(await optOuts(r, id)).toHaveLength(1);
     expect(r.api.writes()).toHaveLength(0);
     expect(await conv(r, id)).toMatchObject({ state: "opted_out", reminder_status: "cancelled" });
@@ -558,6 +560,7 @@ describe("STOP is honoured whatever the shipment eligibility", () => {
     expect(r.api.tms.shipments.get(n.awb)!.opted_out).toBe(true);
     expect(await count(r, id, "opt_out_recorded")).toBe(1);
     expect(await count(r, id, "action_verified")).toBe(1);
+    expect(await outbound(r, id)).toBe(2); // the opener and the one confirmation
     // A reminder never fires for the opted-out conversation.
     r.clock.set(WED_10_IST + 120 * MIN);
     await fireTimer(r.e, r.deps, r.tenant, id);

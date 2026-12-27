@@ -32,6 +32,8 @@ export type ReadOutcome<T> =
 
 export type WriteOutcome =
   | { kind: "ok"; response: TmsWriteResponse; replayed: boolean; diag?: TmsDiag }
+  /** `beforeSend` refused it: no request was made. */
+  | { kind: "not_sent"; code: string; diag?: TmsDiag }
   /** Definite rejection (4xx other than 429): the TMS did not apply the write. */
   | { kind: "rejected"; status: number; code: string | null; diag?: TmsDiag }
   /** 429: definitely not applied; retry after the pause with the SAME key. */
@@ -53,10 +55,16 @@ export interface NdrLookup {
   status: NdrListStatus | null;
 }
 
+/**
+ * Asked after any wait for a rate slot, immediately before the request leaves: a code stops it.
+ * Every implementation of `write` must honour it.
+ */
+export type BeforeSend = () => Promise<string | null>;
+
 export interface TmsPort {
   getShipment(awb: string): Promise<ReadOutcome<TmsShipment>>;
   getPincode(pincode: string): Promise<ReadOutcome<TmsPincode>>;
-  write(actionType: ActionType, awb: string, body: Record<string, unknown>, idempotencyKey: string): Promise<WriteOutcome>;
+  write(actionType: ActionType, awb: string, body: Record<string, unknown>, idempotencyKey: string, beforeSend?: BeforeSend): Promise<WriteOutcome>;
 }
 
 /** Full adapter surface (polling, lookup, webhooks, sandbox). */

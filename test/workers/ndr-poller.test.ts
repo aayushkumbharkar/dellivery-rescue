@@ -65,8 +65,8 @@ async function caseCount(t: string): Promise<number> {
   return (await env.DB.prepare("SELECT COUNT(*) AS n FROM ndr_cases WHERE tenant_id = ?").bind(t).first<{ n: number }>())!.n;
 }
 
-// Explicit per-test timeout for the two full 40/45-page scans: ~1.8 s alone,
-// over the 5 s default when the unit and workers projects run in parallel (WSL).
+// Explicit per-test timeout for the five full 40/45-page scans (2,000+ NDRs each): ~1.8 s alone on
+// WSL, 5-7 s on native Windows with other suites running, over the 5 s default. Nothing else uses it.
 const FULL_SCAN_TIMEOUT_MS = 30_000;
 
 describe("full open-feed scan", () => {
@@ -111,7 +111,7 @@ describe("full open-feed scan", () => {
     expect(await caseCount(t)).toBe(2000);
     expect(reports.at(-1)!.scan!.new).toBe(2000);
     expect(reports.at(-1)!.scan!.duplicates).toBe(4 * 50); // overlap pages re-read, deduped
-  });
+  }, FULL_SCAN_TIMEOUT_MS);
 
   it("not due before next_run_after; a concurrent runner is refused by the lease", async () => {
     const t = await tenant();
@@ -149,7 +149,7 @@ describe("rate budget during a full scan (real limiter, fake clock)", () => {
     // 40 requests at 15/min -> the scan cannot finish faster than ~2 minutes of budget.
     expect(r!.scan!.durationMs).toBeGreaterThanOrEqual(120_000);
     expect(r!.scan!.durationMs).toBeLessThan(200_000);
-  });
+  }, FULL_SCAN_TIMEOUT_MS);
 });
 
 describe("faults and recovery", () => {
@@ -173,7 +173,7 @@ describe("faults and recovery", () => {
     expect(r.outcome).toBe("completed");
     expect(tms.served[served]!.page).toBe(12); // overlap page, not page 1
     expect(await caseCount(t)).toBe(2000);
-  });
+  }, FULL_SCAN_TIMEOUT_MS);
 
   it("a page 500 is retried by the client; persistent 500s stop the run and resume the SAME page after backoff", async () => {
     const t = await tenant();

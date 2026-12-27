@@ -9,7 +9,7 @@
  */
 import type { ActionType } from "../../src/shared/contracts/domain";
 import type { TmsPincode, TmsShipment, TmsWriteResponse } from "../../src/shared/contracts/tms";
-import type { ReadOutcome, TmsPort, WriteOutcome } from "../../src/tms/port";
+import type { BeforeSend, ReadOutcome, TmsPort, WriteOutcome } from "../../src/tms/port";
 import { addDays, dayDiff, istDate, istWeekday, type Clock } from "../../src/domain/time/ist";
 
 export type Fault =
@@ -90,7 +90,9 @@ export class FakeTms implements TmsPort {
     };
   }
 
-  async write(actionType: ActionType, awb: string, body: Record<string, unknown>, key: string): Promise<WriteOutcome> {
+  async write(actionType: ActionType, awb: string, body: Record<string, unknown>, key: string, beforeSend?: BeforeSend): Promise<WriteOutcome> {
+    const refused = await beforeSend?.();
+    if (refused) return { kind: "not_sent", code: refused };
     this.requestLog.push({ op: `write:${actionType}`, awb, key });
     const fault = this.writeFaults.shift();
     if (fault === "rate_limited") return { kind: "rate_limited", retryAfterSeconds: 44 };

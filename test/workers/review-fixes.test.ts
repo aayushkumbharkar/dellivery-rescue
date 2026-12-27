@@ -108,7 +108,7 @@ describe("a failed actor release does not silence the agent", () => {
 });
 
 describe("operator opt-out must be recordable", () => {
-  it("contact scope without a contact identity: 422 before any write", async () => {
+  it("contact scope without a contact identity: kept for the shipment (owner decision), not refused", async () => {
     const r = await consoleRig();
     const c = await r.opened();
     await env.DB.batch([
@@ -116,13 +116,12 @@ describe("operator opt-out must be recordable", () => {
       env.DB.prepare("DELETE FROM customer_identifiers WHERE tenant_id = ?").bind(r.tenant),
     ]);
     r.e.EVAL_API_ENABLED = "false"; // contact scope
-    const before = await r.conv(c.id);
     const res = await act(r, c.caseId, { type: "opt_out" });
-    expect([res.status, res.body.error.code]).toEqual([422, "NO_CONTACT_IDENTITY"]);
-    expect(r.api.writes(c.n.awb)).toHaveLength(0);
-    expect(await r.conv(c.id)).toEqual(before);
-    expect(await count("SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = ? AND action LIKE 'console.action%'", r.tenant)).toBe(0);
-    expect(await count("SELECT COUNT(*) AS n FROM customer_opt_outs WHERE tenant_id = ?", r.tenant)).toBe(0);
+    expect([res.status, res.body.outcome]).toEqual([200, "verified"]);
+    expect(r.api.writes(c.n.awb).map((w) => w.actionType)).toEqual(["opt_out"]);
+    expect((await r.conv(c.id))!.state).toBe("opted_out");
+    expect(await count("SELECT COUNT(*) AS n FROM audit_events WHERE tenant_id = ? AND action LIKE 'console.action%'", r.tenant)).toBe(2);
+    expect(await count("SELECT COUNT(*) AS n FROM customer_opt_outs WHERE tenant_id = ? AND scope = 'shipment' AND contact_hmac IS NULL AND shipment_id = ?", r.tenant, c.shipmentId)).toBe(1);
   });
 });
 

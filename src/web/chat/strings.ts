@@ -31,7 +31,7 @@ export interface ChatStrings {
   stopConfirm: string;
   /** Status line per phase; "" shows none. Only "done" may claim a change. */
   status: Record<ChatPhase, string>;
-  errors: { linkInvalid: string; linkExpired: string; busy: string; resend: string; generic: string };
+  errors: { linkInvalid: string; linkExpired: string; busy: string; optOutSaved: string; resend: string; generic: string };
 }
 
 export const STRINGS: Record<Language, ChatStrings> = {
@@ -73,6 +73,7 @@ export const STRINGS: Record<Language, ChatStrings> = {
       linkInvalid: "This chat link is not valid. Please use the link we sent you.",
       linkExpired: "This chat link has expired.",
       busy: "Your previous message is still being processed. Please try again in a moment.",
+      optOutSaved: "Your request to stop is saved. We will not message you about this order.",
       resend: "The chat changed while sending. Nothing was recorded; please send again.",
       generic: "We could not finish that just now. Check the chat, then try again in a minute.",
     },
@@ -115,6 +116,7 @@ export const STRINGS: Record<Language, ChatStrings> = {
       linkInvalid: "Yeh chat link sahi nahi hai. Kripya hamara bheja hua link kholein.",
       linkExpired: "Yeh chat link expire ho gaya hai.",
       busy: "Aapka pichla message abhi process ho raha hai. Thodi der mein phir koshish karein.",
+      optOutSaved: "Aapki stop request save ho gayi hai. Is order ke baare mein ab message nahi aayenge.",
       resend: "Bhejte waqt chat badal gayi. Kuch record nahi hua; dobara bhejein.",
       generic: "Abhi yeh poora nahi ho paya. Chat dekhein, phir ek minute baad koshish karein.",
     },
@@ -157,6 +159,7 @@ export const STRINGS: Record<Language, ChatStrings> = {
       linkInvalid: "यह चैट लिंक मान्य नहीं है। कृपया हमारा भेजा हुआ लिंक खोलें।",
       linkExpired: "इस चैट लिंक की अवधि समाप्त हो गई है।",
       busy: "आपका पिछला संदेश अभी प्रोसेस हो रहा है। थोड़ी देर में फिर कोशिश करें।",
+      optOutSaved: "मैसेज बंद करने का आपका अनुरोध सेव हो गया है। इस ऑर्डर के बारे में अब मैसेज नहीं आएंगे।",
       resend: "भेजते समय चैट बदल गई। कुछ दर्ज नहीं हुआ; कृपया दोबारा भेजें।",
       generic: "अभी यह पूरा नहीं हो पाया। चैट देखें, फिर एक मिनट बाद कोशिश करें।",
     },
@@ -199,6 +202,7 @@ export const STRINGS: Record<Language, ChatStrings> = {
       linkInvalid: "இந்த உரையாடல் இணைப்பு செல்லாது. நாங்கள் அனுப்பிய இணைப்பைத் திறக்கவும்.",
       linkExpired: "இந்த உரையாடல் இணைப்பு காலாவதியாகிவிட்டது.",
       busy: "உங்கள் முந்தைய செய்தி இன்னும் செயலாக்கப்படுகிறது. சிறிது நேரத்தில் மீண்டும் முயலவும்.",
+      optOutSaved: "செய்திகளை நிறுத்தும் உங்கள் கோரிக்கை சேமிக்கப்பட்டது. இந்த ஆர்டர் பற்றி இனி செய்திகள் வராது.",
       resend: "அனுப்பும்போது உரையாடல் மாறியது. எதுவும் பதிவாகவில்லை; மீண்டும் அனுப்பவும்.",
       generic: "இப்போது இதை முடிக்க முடியவில்லை. உரையாடலைப் பார்த்து, ஒரு நிமிடம் கழித்து மீண்டும் முயலவும்.",
     },

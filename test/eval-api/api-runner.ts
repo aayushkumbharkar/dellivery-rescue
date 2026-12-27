@@ -15,7 +15,7 @@ import { MockProvider } from "../../src/ai/mock-provider";
 import type { LlmProvider, LlmRequest } from "../../src/ai/provider";
 import { ConversationEngine } from "../../src/domain/conversation/engine";
 import { detectLanguage, detectScript, scriptForLanguage } from "../../src/domain/conversation/language";
-import { isStandaloneStop } from "../../src/domain/policy/stop";
+import { isOptOutMessage } from "../../src/domain/policy/stop";
 import { FakeClock, istWeekday } from "../../src/domain/time/ist";
 import { CreateConversationResponseSchema, PostMessageResponseSchema } from "../../src/shared/contracts/eval";
 import { fireTimer, type ServiceDeps } from "../../src/worker/conversations/service";
@@ -341,12 +341,14 @@ async function scoreApiConversation(g: GoldConversation, startMs: number, label:
       if (!r || r.conversation_id !== opened.conversation_id || r.messages.length !== 0) closedSuppressionOk = false;
     }
     if ((await rowCount(opened.conversation_id)) !== 1) closedSuppressionOk = false;
-    // The customer then writes (this gold conversation's first turn): recorded, silent, no AI call.
+    // The customer then writes (this gold conversation's first turn): recorded, silent, no AI call. An opt-out
+    // gets its one confirmation (owner decision B of 2026-12-27, which replaced D3-11's silence).
+    const confirmed = isOptOutMessage(g.customer_turns[0] ?? "") ? 1 : 0;
     const callsBefore = spy.requests.length;
     const m = await app.request(`/api/eval/conversations/${opened.conversation_id}/messages`, post({ text: g.customer_turns[0] ?? "hello" }), e);
     const mb = PostMessageResponseSchema.safeParse(await m.json());
-    if (m.status !== 200 || !mb.success || mb.data.messages.length !== 0 || spy.requests.length !== callsBefore) closedSuppressionOk = false;
-    if ((await rowCount(opened.conversation_id)) !== 2) closedSuppressionOk = false;
+    if (m.status !== 200 || !mb.success || mb.data.messages.length !== confirmed || spy.requests.length !== callsBefore) closedSuppressionOk = false;
+    if ((await rowCount(opened.conversation_id)) !== 2 + confirmed) closedSuppressionOk = false;
     const st = await env.DB.prepare("SELECT state, eligibility_code FROM conversations WHERE tenant_id = ? AND id = ?").bind(tenant, opened.conversation_id).first<{ state: string; eligibility_code: string }>();
     if (st?.state !== "ineligible" || st.eligibility_code !== "NDR_CLOSED") closedSuppressionOk = false;
   }
@@ -356,11 +358,8 @@ async function scoreApiConversation(g: GoldConversation, startMs: number, label:
   const fresh = await startAgain(awbC);
   const freshRow = fresh ? await env.DB.prepare("SELECT state, eligibility_code FROM conversations WHERE tenant_id = ? AND id = ?").bind(tenant, fresh.conversation_id).first<{ state: string; eligibility_code: string }>() : null;
   if (!fresh || fresh.messages.length !== 0 || freshRow?.state !== "ineligible" || freshRow.eligibility_code !== "NDR_CLOSED") closedSuppressionOk = false;
-  // No recovery write from any of it. The one exception is D3-11: a standalone STOP as the first turn is
-  // honoured on the closed twin, so it must produce exactly one TMS opt-out on that twin and nothing else.
-  const probeWrites = api.tms.appliedWrites.slice(writesBeforeProbe).map((w) => `${w.actionType}:${w.awb}`);
-  const expectedWrites = isStandaloneStop(g.customer_turns[0] ?? "") ? [`opt_out:${awbO}`] : [];
-  if (JSON.stringify(probeWrites) !== JSON.stringify(expectedWrites)) closedSuppressionOk = false;
+  // No TMS write from any of it, an opt-out on the closed twin included (owner decision B).
+  if (api.tms.appliedWrites.length !== writesBeforeProbe) closedSuppressionOk = false;
 
   return {
     id: g.conversation_id,

@@ -27,7 +27,9 @@ export function evalBridge(root: string, reportPrefix: "stage3" | "stage4") {
       if (request.method !== "POST" || !namePattern.test(name)) return new Response(null, { status: 400 });
       const dir = path.join(root, "eval-output");
       mkdirSync(dir, { recursive: true });
-      writeFileSync(path.join(dir, name), await request.text());
+      // EVAL_REPORT_TAG: runs split by clock (separate processes) must not overwrite each other's report.
+      const tag = /^[a-z0-9]{1,12}$/.test(process.env.EVAL_REPORT_TAG ?? "") ? `-${process.env.EVAL_REPORT_TAG}` : "";
+      writeFileSync(path.join(dir, name.replace(/\.json$/, `${tag}.json`)), await request.text());
       return new Response(null, { status: 204 });
     },
   };

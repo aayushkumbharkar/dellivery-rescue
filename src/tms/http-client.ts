@@ -27,7 +27,7 @@ import {
   type TmsShipment,
 } from "../shared/contracts/tms";
 import { z } from "zod";
-import type { NdrListStatus, NdrLookup, ReadOutcome, TmsClient, TmsDiag, WebhookOutcome, WriteOutcome } from "./port";
+import type { BeforeSend, NdrListStatus, NdrLookup, ReadOutcome, TmsClient, TmsDiag, WebhookOutcome, WriteOutcome } from "./port";
 import { WRITE_ROUTE } from "./port";
 import { RateGateDeferred, type Priority, type RateGate } from "./rate-gate";
 import { TmsMetrics } from "./metrics";
@@ -62,7 +62,9 @@ type Raw =
   | { kind: "timeout"; latencyMs: number }
   | { kind: "network"; latencyMs: number }
   /** Not sent: the rate budget's next slot is beyond this caller's wait limit. */
-  | { kind: "deferred"; latencyMs: 0; retryAfterSeconds: number };
+  | { kind: "deferred"; latencyMs: 0; retryAfterSeconds: number }
+  /** Not sent: `beforeSend` refused it. */
+  | { kind: "refused"; latencyMs: 0; code: string };
 
 const NdrEnvelopeSchema = z.object({
   data: z.array(z.unknown()),
@@ -111,7 +113,7 @@ export class HttpTmsClient implements TmsClient {
   }
 
   /** One rate-limited HTTP attempt. */
-  private async send(method: "GET" | "POST", path: string, body?: unknown, idempotencyKey?: string): Promise<Raw & { waitMs: number }> {
+  private async send(method: "GET" | "POST", path: string, body?: unknown, idempotencyKey?: string, beforeSend?: BeforeSend): Promise<Raw & { waitMs: number }> {
     let waitMs: number;
     try {
       ({ waitMs } = await this.o.gate.acquire(this.priority));
@@ -123,6 +125,9 @@ export class HttpTmsClient implements TmsClient {
       throw e;
     }
     this.metrics.recordWait(waitMs);
+    // The wait can be long: what the caller checked before it may no longer hold.
+    const refused = await beforeSend?.();
+    if (refused) return { kind: "refused", latencyMs: 0, code: refused, waitMs };
     const headers: Record<string, string> = { authorization: `Bearer ${this.o.apiKey}`, accept: "application/json" };
     if (body !== undefined) headers["content-type"] = "application/json";
     if (idempotencyKey) headers["idempotency-key"] = idempotencyKey;
@@ -236,14 +241,18 @@ export class HttpTmsClient implements TmsClient {
   }
 
   /** POST: one attempt, classified. Never retried here. */
-  private async post(op: string, path: string, body: unknown, idempotencyKey?: string): Promise<{ r: Raw; diag: TmsDiag }> {
+  private async post(op: string, path: string, body: unknown, idempotencyKey?: string, beforeSend?: BeforeSend): Promise<{ r: Raw; diag: TmsDiag }> {
     // A deferred POST was never sent, so it is a definite "not applied".
-    const r = await this.send("POST", path, body, idempotencyKey);
+    const r = await this.send("POST", path, body, idempotencyKey, beforeSend);
     const diag: TmsDiag = { op, attempts: 1, rateWaitMs: r.waitMs, latencyMs: r.latencyMs };
     if (r.kind === "deferred") {
       diag.attempts = 0;
       diag.code = "RATE_BUDGET_DEFERRED";
       diag.retryAfterSeconds = r.retryAfterSeconds;
+    }
+    if (r.kind === "refused") {
+      diag.attempts = 0;
+      diag.code = r.code;
     }
     if (r.kind === "response") {
       diag.status = r.status;
@@ -306,9 +315,10 @@ export class HttpTmsClient implements TmsClient {
   }
 
   // ------------------------------------------------------------------ writes
-  async write(actionType: ActionType, awb: string, body: Record<string, unknown>, idempotencyKey: string): Promise<WriteOutcome> {
+  async write(actionType: ActionType, awb: string, body: Record<string, unknown>, idempotencyKey: string, beforeSend?: BeforeSend): Promise<WriteOutcome> {
     if (!idempotencyKey) throw new Error("idempotency key is required for every write");
-    const { r, diag } = await this.post(`write_${actionType}`, `/v1/shipments/${encodeURIComponent(awb)}/${WRITE_ROUTE[actionType]}`, body, idempotencyKey);
+    const { r, diag } = await this.post(`write_${actionType}`, `/v1/shipments/${encodeURIComponent(awb)}/${WRITE_ROUTE[actionType]}`, body, idempotencyKey, beforeSend);
+    if (r.kind === "refused") return { kind: "not_sent", code: r.code, diag };
     if (r.kind === "deferred") return { kind: "rate_limited", retryAfterSeconds: r.retryAfterSeconds, diag };
     if (r.kind === "timeout") return { kind: "uncertain", reason: "timeout", diag };
     if (r.kind === "network") return { kind: "uncertain", reason: "network", diag };
@@ -342,6 +352,7 @@ export class HttpTmsClient implements TmsClient {
     const reason = webhookUrlProblem(url, this.o.allowedWebhookHosts ?? []);
     if (reason) return { kind: "refused", reason };
     const { r, diag } = await this.post("register_webhook", "/v1/webhooks", { url });
+    if (r.kind === "refused") throw new Error("unreachable: no beforeSend");
     if (r.kind === "deferred") return { kind: "rate_limited", retryAfterSeconds: r.retryAfterSeconds, diag };
     if (r.kind === "timeout") return { kind: "uncertain", reason: "timeout", diag };
     if (r.kind === "network") return { kind: "uncertain", reason: "network", diag };

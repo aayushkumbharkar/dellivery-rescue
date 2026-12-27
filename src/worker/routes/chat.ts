@@ -24,6 +24,8 @@ const MESSAGES: Record<string, string> = {
   CONVERSATION_NOT_FOUND: "Conversation not found",
   CONVERSATION_BUSY: "Your previous message is still being processed",
   TURN_SUPERSEDED: "The conversation changed; nothing was recorded, please send again",
+  OPT_OUT_SAVED: "Your request to stop is saved; you will not get more messages about this order",
+  OPT_OUT_NOT_RECORDED: "We could not save your request to stop yet; please send it again",
   ADDRESS_NOT_EXPECTED: "The address cannot be changed in this chat now",
   MESSAGE_TOO_LONG: `Message text exceeds ${MAX_MESSAGE_CHARS} characters`,
 };
@@ -80,10 +82,17 @@ export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
     return res.kind === "error" ? serviceError(c, res) : respond(c);
   };
 
+  /** The customer wrote, although the message is refused here (service: customer_wrote_at). */
+  const wrote = async (c: Context<Vars>) => {
+    const { tenantId, conversationId } = c.get("link");
+    await repoFor(c.env).customerWrote(tenantId, conversationId, deps.clock.now());
+  };
+
   r.get("/conversation", respond);
 
   r.post("/messages", async (c) => {
     const parsed = ChatMessageRequestSchema.safeParse(await readJson(c.req.raw));
+    if (!parsed.success || parsed.data.text.length > MAX_MESSAGE_CHARS) await wrote(c);
     if (!parsed.success) return badRequest(c, parsed.error.issues.map((i) => i.path.join(".")));
     if (parsed.data.text.length > MAX_MESSAGE_CHARS) return c.json(errorBody("MESSAGE_TOO_LONG"), 400);
     if (!(await load(c))) return notFound(c);
@@ -97,6 +106,7 @@ export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
 
   r.post("/address", async (c) => {
     const parsed = ChatAddressRequestSchema.safeParse(await readJson(c.req.raw));
+    await wrote(c); // whichever check below refuses it
     if (!parsed.success) return badRequest(c, parsed.error.issues.map((i) => i.path.join(".")));
     const row = await load(c);
     if (!row) return notFound(c);

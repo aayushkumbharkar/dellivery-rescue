@@ -9,7 +9,8 @@
  */
 import type { Language } from "../../shared/contracts/domain";
 import type { ReasonCode, Slot } from "../../shared/contracts/tms";
-import { istWeekday } from "../time/ist";
+import type { Channel, Frequency } from "../policy/contact-preference";
+import { IST_OFFSET_MS, istWeekday } from "../time/ist";
 
 type L<T> = Record<Language, T>;
 
@@ -47,6 +48,13 @@ export interface AddressView {
   pincode: string;
 }
 const addr = (a: AddressView) => `${a.line1}, ${a.landmark}, ${a.city} - ${a.pincode}`;
+
+/** An instant as an IST date and clock time. */
+function fmtInstant(at: number, lang: Language): string {
+  const ist = new Date(at + IST_OFFSET_MS).toISOString();
+  const h = Number(ist.slice(11, 13));
+  return `${fmtDate(ist.slice(0, 10), lang)}, ${h % 12 || 12}:${ist.slice(14, 16)} ${h < 12 ? "AM" : "PM"}`;
+}
 
 export const T = {
   opener(lang: Language, brand: string, reason: ReasonCode): string {
@@ -260,6 +268,75 @@ export const T = {
     }[lang];
   },
 
+  /** Speaks for this chat only: the courier's own calls are not ours to promise. */
+  noCallNoted(lang: Language, until: number | null): string {
+    const when = until === null ? null : fmtInstant(until, lang);
+    return {
+      en: `Noted. We won't call you from this chat${when ? ` before ${when}` : ""}. You can sort out your delivery right here.`,
+      hinglish: `Theek hai. Is chat ki taraf se ${when ? `${when} se pehle ` : ""}phone call nahi aayegi. Aap apni delivery yahin tay kar sakte hain.`,
+      hi: `ठीक है। इस चैट की ओर से ${when ? `${when} से पहले ` : ""}फ़ोन कॉल नहीं आएगी। आप अपनी डिलीवरी यहीं तय कर सकते हैं।`,
+      ta: `சரி. ${when ? `${when}-க்கு முன் ` : ""}இந்த சாட்டிலிருந்து தொலைபேசி அழைப்பு வராது. உங்கள் டெலிவரியை இங்கேயே முடிவு செய்யலாம்.`,
+    }[lang];
+  },
+  /** Says only what we control: we do not write first. A reply to the customer's own message is not outreach. */
+  holdNoted(lang: Language, until: number | null): string {
+    if (until === null) {
+      return {
+        en: "Noted. We won't message you first for now. Until when should we wait? You can write here any time.",
+        hinglish: "Theek hai. Abhi hum apni taraf se message nahi karenge. Kab tak rukein? Aap yahan kabhi bhi likh sakte hain.",
+        hi: "ठीक है। अभी हम अपनी ओर से संदेश नहीं भेजेंगे। कब तक रुकें? आप यहाँ कभी भी लिख सकते हैं।",
+        ta: "சரி. இப்போதைக்கு நாங்களாக செய்தி அனுப்ப மாட்டோம். எப்போது வரை காத்திருக்க வேண்டும்? நீங்கள் எப்போது வேண்டுமானாலும் இங்கே எழுதலாம்.",
+      }[lang];
+    }
+    const when = fmtInstant(until, lang);
+    return {
+      en: `Noted. We won't message you first before ${when}. You can write here any time.`,
+      hinglish: `Theek hai. ${when} se pehle hum apni taraf se message nahi karenge. Aap yahan kabhi bhi likh sakte hain.`,
+      hi: `ठीक है। ${when} से पहले हम अपनी ओर से संदेश नहीं भेजेंगे। आप यहाँ कभी भी लिख सकते हैं।`,
+      ta: `சரி. ${when}-க்கு முன் நாங்களாக செய்தி அனுப்ப மாட்டோம். நீங்கள் எப்போது வேண்டுமானாலும் இங்கே எழுதலாம்.`,
+    }[lang];
+  },
+  /** One channel only; this chat goes on. */
+  noChannelNoted(lang: Language, channel: Channel): string {
+    const c = { whatsapp: "WhatsApp", sms: "SMS", email: "email" }[channel];
+    return {
+      en: `Noted. We won't message you on ${c}. You can sort out your delivery right here in this chat.`,
+      hinglish: `Theek hai. Hum aapko ${c} par message nahi karenge. Aap apni delivery yahin is chat mein tay kar sakte hain.`,
+      hi: `ठीक है। हम आपको ${c} पर संदेश नहीं भेजेंगे। आप अपनी डिलीवरी यहीं इस चैट में तय कर सकते हैं।`,
+      ta: `சரி. ${c}-இல் உங்களுக்கு செய்தி அனுப்ப மாட்டோம். உங்கள் டெலிவரியை இந்த சாட்டிலேயே முடிவு செய்யலாம்.`,
+    }[lang];
+  },
+  /** Promises only what is done: no reminders. "unclear" asks how often is all right. */
+  frequencyNoted(lang: Language, f: Frequency): string {
+    if (f === "unclear") {
+      return {
+        en: "Understood. We won't send you reminders. How often may we message you: once a day, once a week, or only for something important?",
+        hinglish: "Samajh gaye. Hum reminder nahi bhejenge. Kitni baar message karna theek hai: din mein ek baar, hafte mein ek baar, ya sirf zaroori baat par?",
+        hi: "समझ गए। हम रिमाइंडर नहीं भेजेंगे। कितनी बार संदेश भेजना ठीक है: दिन में एक बार, हफ्ते में एक बार, या सिर्फ़ ज़रूरी बात पर?",
+        ta: "புரிந்தது. நினைவூட்டல்கள் அனுப்ப மாட்டோம். எவ்வளவு அடிக்கடி செய்தி அனுப்பலாம்: ஒரு நாளைக்கு ஒரு முறை, வாரம் ஒரு முறை, அல்லது முக்கியமானதற்கு மட்டும்?",
+      }[lang];
+    }
+    const often = {
+      daily: { en: "at most once a day", hinglish: "din mein zyada se zyada ek baar", hi: "दिन में ज़्यादा से ज़्यादा एक बार", ta: "ஒரு நாளைக்கு அதிகபட்சம் ஒரு முறை" },
+      weekly: { en: "at most once a week", hinglish: "hafte mein zyada se zyada ek baar", hi: "हफ्ते में ज़्यादा से ज़्यादा एक बार", ta: "வாரத்திற்கு அதிகபட்சம் ஒரு முறை" },
+      important_only: { en: "only for something important", hinglish: "sirf zaroori baat par", hi: "सिर्फ़ ज़रूरी बात पर", ta: "முக்கியமானதற்கு மட்டும்" },
+    }[f][lang];
+    return {
+      en: `Noted: ${often}. We won't send you reminders.`,
+      hinglish: `Note kar liya: ${often}. Hum reminder nahi bhejenge.`,
+      hi: `नोट कर लिया: ${often}। हम रिमाइंडर नहीं भेजेंगे।`,
+      ta: `குறித்துக்கொண்டோம்: ${often}. நினைவூட்டல்கள் அனுப்ப மாட்டோம்.`,
+    }[lang];
+  },
+  /** "Shivaji Chowk, stop" or "how do I unsubscribe?": nothing is stored until the customer says STOP. */
+  stopUnclear(lang: Language): string {
+    return {
+      en: "If you want no more messages from us, reply STOP. If you meant your address or delivery, please tell me what you need.",
+      hinglish: "Agar aapko hamare message nahi chahiye to STOP likhkar bhejein. Agar aap address ya delivery ki baat kar rahe hain to bataiye kya chahiye.",
+      hi: "अगर आपको हमारे संदेश नहीं चाहिए तो STOP लिखकर भेजें। अगर आप पते या डिलीवरी की बात कर रहे हैं तो बताइए क्या चाहिए।",
+      ta: "எங்கள் செய்திகள் வேண்டாம் என்றால் STOP என்று அனுப்பவும். முகவரி அல்லது டெலிவரி பற்றி என்றால், என்ன வேண்டும் என்று சொல்லுங்கள்.",
+    }[lang];
+  },
   optOutConfirmed(lang: Language): string {
     return {
       en: "You're unsubscribed. We won't send you any more messages about this order.",

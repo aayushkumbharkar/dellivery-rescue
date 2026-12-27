@@ -45,6 +45,7 @@ interface Row {
   last_error_code: string | null;
   created_by: ShipmentAction["createdBy"];
   created_at: number;
+  requested_at: number | null;
   updated_at: number;
   lease_until: number | null;
   consumed_at: number | null;
@@ -54,7 +55,7 @@ interface Row {
 }
 
 const COLS = `id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash, payload_ct,
-  status, attempts, last_error_code, created_by, created_at, updated_at, lease_until, consumed_at, attempts_json, verification_json, review_reason`;
+  status, attempts, last_error_code, created_by, created_at, requested_at, updated_at, lease_until, consumed_at, attempts_json, verification_json, review_reason`;
 
 const inList = (xs: readonly string[]) => xs.map((x) => `'${x}'`).join(", ");
 
@@ -75,6 +76,9 @@ function errText(e: unknown): string {
   }
   return parts.join(" | ");
 }
+
+export type StaleRef = Pick<ActionRecord, "id" | "tenantId" | "caseId" | "createdAt">;
+export const POSTPONE_MS = 15 * 60_000;
 
 export class D1ActionLedger implements ActionLedger {
   constructor(
@@ -102,6 +106,7 @@ export class D1ActionLedger implements ActionLedger {
       createdBy: r.created_by,
       payload,
       createdAt: r.created_at,
+      requestedAt: r.requested_at ?? r.created_at,
       updatedAt: r.updated_at,
       leaseUntil: r.lease_until,
       consumedAt: r.consumed_at,
@@ -129,6 +134,22 @@ export class D1ActionLedger implements ActionLedger {
     return { verifiedRto: !!row?.rto, verifiedOptOut: !!row?.opt, activeReattempt: !!row?.rea, inFlightActionId: row?.inflight ?? null };
   }
 
+  /** Contact scope is resolved from the shipment's own customer and conversations, always inside its tenant and brand. */
+  async optedOut(tenantId: string, shipmentId: string): Promise<boolean> {
+    const row = await this.db
+      .prepare(
+        `SELECT 1 AS hit FROM shipments s WHERE s.tenant_id = ?1 AND s.id = ?2 AND (s.opted_out = 1
+           OR EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = ?1 AND a.shipment_id = ?2 AND a.action_type = 'opt_out' AND a.status = 'verified')
+           OR EXISTS (SELECT 1 FROM customer_opt_outs o WHERE o.tenant_id = ?1 AND ((o.scope = 'shipment' AND o.shipment_id = ?2)
+             OR (o.scope = 'contact' AND o.brand_id = s.brand_id AND (
+               o.contact_hmac IN (SELECT ci.identifier_hmac FROM customer_identifiers ci WHERE ci.tenant_id = ?1 AND ci.customer_id = s.customer_id AND ci.kind = 'phone')
+               OR o.contact_hmac IN (SELECT c.contact_hmac FROM conversations c WHERE c.tenant_id = ?1 AND c.shipment_id = ?2))))))`,
+      )
+      .bind(tenantId, shipmentId)
+      .first<{ hit: number }>();
+    return row !== null;
+  }
+
   async nextVersion(tenantId: string, shipmentId: string, actionType: ActionType): Promise<number> {
     const r = await this.db
       .prepare("SELECT COALESCE(MAX(action_version), 0) + 1 AS v FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? AND action_type = ?")
@@ -151,11 +172,11 @@ export class D1ActionLedger implements ActionLedger {
       const row = await this.db
         .prepare(
           `INSERT INTO shipment_actions (id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash, payload_ct,
-             status, attempts, created_by, created_at, updated_at, lease_until)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+             status, attempts, created_by, created_at, requested_at, updated_at, lease_until)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
            RETURNING ${COLS}`,
         )
-        .bind(id, a.tenantId, a.shipmentId, a.caseId, a.awb, a.actionType, a.actionVersion, a.idempotencyKey, a.payloadHash, payloadCt, a.createdBy, a.now, a.now, a.leaseUntil)
+        .bind(id, a.tenantId, a.shipmentId, a.caseId, a.awb, a.actionType, a.actionVersion, a.idempotencyKey, a.payloadHash, payloadCt, a.createdBy, a.now, a.requestedAt ?? a.now, a.now, a.leaseUntil)
         .first<Row>();
       if (!row) throw new Error("insert returned no row");
       return await this.toRecord(row);
@@ -221,10 +242,13 @@ export class D1ActionLedger implements ActionLedger {
     }
     try {
       const row = await this.db
-        .prepare(`UPDATE shipment_actions SET ${sets.join(", ")} WHERE id = ? RETURNING ${COLS}`)
-        .bind(...args, id)
+        .prepare(`UPDATE shipment_actions SET ${sets.join(", ")} WHERE id = ?${patch.heldUntil === undefined ? "" : " AND lease_until IS ?"} RETURNING ${COLS}`)
+        .bind(...args, id, ...(patch.heldUntil === undefined ? [] : [patch.heldUntil]))
         .first<Row>();
-      if (!row) throw new Error("unknown action");
+      if (!row) {
+        if (patch.heldUntil !== undefined && (await this.db.prepare("SELECT 1 AS hit FROM shipment_actions WHERE id = ?").bind(id).first())) throw new LedgerConstraintError("CLAIM_LOST");
+        throw new Error("unknown action");
+      }
       return await this.toRecord(row);
     } catch (e) {
       if (/ACTION_STATUS_FINAL/.test(errText(e))) throw new LedgerConstraintError("ACTION_STATUS_FINAL");
@@ -237,16 +261,47 @@ export class D1ActionLedger implements ActionLedger {
     return row ? this.toRecord(row) : null;
   }
 
-  async findStale(now: number, limit: number): Promise<ActionRecord[]> {
+  async reviewed(tenantId: string, shipmentId: string, before: number): Promise<ActionRecord[]> {
+    const { results } = await this.db
+      .prepare(`SELECT ${COLS} FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? AND status = 'needs_human_review' AND consumed_at IS NULL AND action_type <> 'opt_out' AND updated_at < ? ORDER BY created_at`)
+      .bind(tenantId, shipmentId, before)
+      .all<Row>();
+    return Promise.all(results.map((r) => this.toRecord(r)));
+  }
+
+  /** A row that cannot be handled now goes to the back of the queue, so that it does not hold up the others. */
+  async postpone(id: string, now: number): Promise<void> {
+    await this.db
+      .prepare(`UPDATE shipment_actions SET lease_until = ? WHERE id = ? AND status IN (${inList(IN_FLIGHT_STATUSES)}) AND lease_until < ?`)
+      .bind(now + POSTPONE_MS, id, now)
+      .run();
+  }
+
+  /**
+   * A row whose payload cannot be decrypted is postponed and reported, never returned. Rows of a shipment
+   * whose chat has a customer's turn running (at `wallNow`) are left for the next run: that turn may change the customer's mind.
+   */
+  async findStale(now: number, limit: number, onUnreadable: (a: StaleRef) => Promise<void> | void = () => undefined, wallNow = 0): Promise<ActionRecord[]> {
     const { results } = await this.db
       .prepare(
         `SELECT ${COLS} FROM shipment_actions
          WHERE status IN (${inList(IN_FLIGHT_STATUSES)}) AND lease_until IS NOT NULL AND lease_until < ?
+           AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.tenant_id = shipment_actions.tenant_id AND c.shipment_id = shipment_actions.shipment_id
+                           AND c.lease_owner LIKE 'turn_%' AND c.lease_expires_at > ?)
          ORDER BY lease_until LIMIT ?`,
       )
-      .bind(now, limit)
+      .bind(now, wallNow || Number.MAX_SAFE_INTEGER, limit)
       .all<Row>();
-    return Promise.all(results.map((r) => this.toRecord(r)));
+    const out: ActionRecord[] = [];
+    for (const r of results) {
+      try {
+        out.push(await this.toRecord(r));
+      } catch {
+        await this.postpone(r.id, now);
+        await onUnreadable({ id: r.id, tenantId: r.tenant_id, caseId: r.case_id, createdAt: r.created_at });
+      }
+    }
+    return out;
   }
 
   async claimStale(id: string, now: number, leaseUntil: number): Promise<ActionRecord | null> {

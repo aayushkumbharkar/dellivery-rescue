@@ -134,10 +134,10 @@ describe("shipment write invariants", () => {
       await expect(action(w, t, "pending", 1, { by: "system" }), `${t} system`).rejects.toThrow(/OPTED_OUT/);
     }
   });
-  it("Stage 2: an operator action is still possible after opt-out", async () => {
+  it("owner policy 1: an operator action is refused after opt-out too", async () => {
     const w = await world();
     await action(w, "opt_out", "verified", 1);
-    await action(w, "rto", "pending", 1, { by: "operator" });
+    await expect(action(w, "rto", "pending", 1, { by: "operator" })).rejects.toThrow(/OPTED_OUT/);
   });
   it("Stage 2: opt-out does not block completing an already-running action, or status sync", async () => {
     const w = await world();
@@ -211,9 +211,36 @@ describe("opt-out scope (D-2)", () => {
       "INSERT INTO customer_opt_outs (id, tenant_id, brand_id, scope, contact_hmac, shipment_id, source, created_at) VALUES (?, ?, ?, ?, ?, ?, 'stop_command', ?)",
       uid("oo"), w.tenant, w.brand, scope, contact, shipment, NOW,
     );
-  it("production tenants cannot record shipment-scoped opt-outs", async () => {
+  it("production: a shipment-scoped opt-out only when no contact is known, once per shipment (0006)", async () => {
     const w = await world("production");
-    await expect(optOut(w, "shipment", null, w.shipment)).rejects.toThrow(/SHIPMENT_SCOPE_EVALUATOR_ONLY/);
+    await expect(optOut(w, "shipment", HEX64("d"), w.shipment)).rejects.toThrow(/SHIPMENT_SCOPE_NEEDS_NO_CONTACT/);
+    await optOut(w, "shipment", null, w.shipment);
+    await expect(optOut(w, "shipment", null, w.shipment)).rejects.toThrow(/UNIQUE/);
+    await expect(optOut(w, "shipment", null, null)).rejects.toThrow(/CHECK/);
+  });
+  it("0006: contact preferences follow the same scope rule; a hold and a no-call wish may have no known end", async () => {
+    const w = await world("production");
+    const pref = (scope: string, contact: string | null, shipment: string | null, kind: string, until: number | null) =>
+      run("INSERT INTO contact_preferences (id, tenant_id, brand_id, scope, contact_hmac, shipment_id, kind, until_at, set_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", uid("cp"), w.tenant, w.brand, scope, contact, shipment, kind, until, NOW);
+    await expect(pref("shipment", HEX64("e"), w.shipment, "hold", NOW + 1)).rejects.toThrow(/SHIPMENT_SCOPE_NEEDS_NO_CONTACT/);
+    await expect(pref("contact", null, null, "hold", null)).rejects.toThrow(/CHECK/);
+    await expect(pref("contact", HEX64("e"), null, "forever", null)).rejects.toThrow(/CHECK/);
+    // Owner decision 6: a hold whose end is not known is stored without one, so that it never lapses by itself.
+    await pref("contact", HEX64("e"), null, "hold", null);
+    await pref("shipment", null, w.shipment, "hold", NOW + 1);
+    await pref("contact", HEX64("e"), null, "no_call", null);
+    await pref("contact", HEX64("f"), null, "no_call", NOW + 1);
+    await expect(pref("contact", HEX64("f"), null, "no_call", NOW + 2)).rejects.toThrow(/UNIQUE/);
+  });
+  it("0006 on existing rows: opt-outs from before are marked confirmed, so nobody is told twice", async () => {
+    const m = (env as unknown as { TEST_MIGRATIONS: { name: string; queries: string[] }[] }).TEST_MIGRATIONS.find((x) => x.name.startsWith("0006"))!;
+    const backfill = m.queries.find((q) => /UPDATE customer_opt_outs SET confirmed_at/.test(q))!;
+    const w = await world();
+    await optOut(w, "contact", HEX64("9"), null);
+    const at = () => env.DB.prepare("SELECT confirmed_at AS c FROM customer_opt_outs WHERE tenant_id = ?").bind(w.tenant).first<{ c: number | null }>();
+    expect((await at())!.c).toBeNull();
+    await env.DB.prepare(backfill.slice(backfill.indexOf("UPDATE"))).run();
+    expect((await at())!.c).toBe(NOW);
   });
   it("evaluator tenants can, once per shipment", async () => {
     const w = await world("evaluator");

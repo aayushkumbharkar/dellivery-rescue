@@ -166,14 +166,15 @@ describe("D1ActionLedger: concurrency is decided by D1", () => {
 });
 
 describe("D1ActionLedger: opt-out and RTO rules", () => {
-  it("after a verified opt-out: agent/system recovery refused, operator allowed, localState reports it", async () => {
+  it("after a verified opt-out: every recovery action refused, whoever asks; localState reports it", async () => {
     const w = await world();
     const l = ledger();
     const o = await l.create(na(w, { actionType: "opt_out", payload: {} }));
     await l.update(o.id, { status: "verified", now: NOW });
     expect(await code(l.create(na(w, { actionType: "reattempt", payload: {} })))).toBe("OPTED_OUT");
     expect(await code(l.create(na(w, { actionType: "rto", createdBy: "system", payload: { reason: "r" } })))).toBe("OPTED_OUT");
-    expect(await code(l.create(na(w, { actionType: "rto", createdBy: "operator", payload: { reason: "r" } })))).toBe("OK");
+    expect(await code(l.create(na(w, { actionType: "rto", createdBy: "operator", payload: { reason: "r" } })))).toBe("OPTED_OUT");
+    expect(await l.optedOut(w.tenant, w.shipment)).toBe(true);
     expect((await l.localState(w.tenant, w.shipment)).verifiedOptOut).toBe(true);
   });
 
