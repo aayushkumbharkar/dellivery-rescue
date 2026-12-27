@@ -45,6 +45,7 @@ describe("public demo", () => {
     await c.say("yes");
     expect(await actions(c.awb)).toEqual([{ action_type: "reattempt", status: "verified" }]);
     expect(await caseOf(c.awb)).toMatchObject({ tenant_id: DEMO_TENANT_ID, status: "resolved" });
+    expect(await c.say("thanks")).toMatchObject({ demo: true }); // the page labels it as simulated
   });
 
   it("STOP is recorded and later messages write nothing", async () => {

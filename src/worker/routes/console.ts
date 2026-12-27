@@ -12,6 +12,7 @@ import { D1ContactPreferences } from "../db/d1-contact-preferences";
 import { D1SuppressionStore } from "../db/d1-suppression-store";
 import { isAddressReadback } from "../../domain/conversation/templates";
 import { istDate, isValidCalendarDate, systemClock } from "../../domain/time/ist";
+import { DEMO_TENANT_ID } from "../config/tenants";
 import { LanguageSchema } from "../../shared/contracts/domain";
 import {
   isSessionSecret,
@@ -143,7 +144,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     await next();
   });
 
-  const publicOperator = (o: Operator) => ({ id: o.id, displayName: o.displayName, role: o.role });
+  const publicOperator = (o: Operator) => ({ id: o.id, displayName: o.displayName, role: o.role, ...(o.tenantId === DEMO_TENANT_ID ? { demo: true } : {}) });
   const cookie = { httpOnly: true, secure: true, sameSite: "Strict" as const, path: "/api/console" };
 
   r.post("/login", async (c) => {

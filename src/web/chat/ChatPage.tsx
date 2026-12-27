@@ -162,6 +162,11 @@ function Chat({ token }: { token: string }) {
           </button>
         )}
       </header>
+      {view?.demo && (
+        <p className="chat-demo" lang="en">
+          Demo: this shipment and its delivery system are simulated.
+        </p>
+      )}
 
       {confirmStop && !stopped && (
         <div className="chat-stop" role="group" aria-label={t.stopQuestion}>

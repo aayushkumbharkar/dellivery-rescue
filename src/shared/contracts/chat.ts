@@ -51,6 +51,8 @@ export const ChatViewSchema = z
     /** Names the readback on screen; a yes / no sent with an older one gets 409 TURN_SUPERSEDED. */
     readback: z.number().int().nullable(),
     messages: z.array(ChatMessageSchema),
+    /** Present only in the public demo: the shipment and its TMS are simulated, and the page says so. */
+    demo: z.literal(true).optional(),
   })
   .strict();
 export type ChatView = z.infer<typeof ChatViewSchema>;

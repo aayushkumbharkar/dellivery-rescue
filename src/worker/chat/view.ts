@@ -1,6 +1,7 @@
 /** The customer-safe view of one conversation. Tenant-scoped; decrypts only its message bodies. */
 import type { ChatPhase, ChatView } from "../../shared/contracts/chat";
 import { ADDRESS_FIELDS, type AddressField } from "../../shared/contracts/chat";
+import { DEMO_TENANT_ID } from "../config/tenants";
 import { loadActiveBrandConfig } from "../db/brand-config-repo";
 import { ConversationRepository, type ConversationRow } from "../db/conversation-repo";
 import type { AppEnv } from "../env";
@@ -43,6 +44,7 @@ export async function chatView(env: AppEnv, repo: ConversationRepository, row: C
     addressFields.length > 0 &&
     ((row.state === "collecting_fields" && row.awaiting_field !== null) || (row.state === "awaiting_reply" && row.reason_code === "ADDRESS_ISSUE" && row.last_inbound_at === null));
   return {
+    ...(row.tenant_id === DEMO_TENANT_ID ? { demo: true as const } : {}),
     brand: brand?.name ?? "",
     language: row.language,
     phase,

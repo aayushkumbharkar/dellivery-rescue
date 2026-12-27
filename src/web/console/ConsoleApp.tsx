@@ -73,6 +73,11 @@ export function ConsoleApp() {
               Sign out
             </button>
           </nav>
+          {operator.demo && (
+            <p className="ops-demo">
+              <strong>Demo with simulated data.</strong> “Verified” means checked on the simulated TMS. No real TMS or customer is involved.
+            </p>
+          )}
           {caseId ? <CaseDetail caseId={caseId} operator={operator} onBack={() => setCaseId(null)} /> : tab === "queue" ? <Queue onOpen={setCaseId} /> : <MetricsPanel />}
         </>
       )}

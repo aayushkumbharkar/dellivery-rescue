@@ -11,9 +11,29 @@ It runs on Cloudflare Workers, D1 and Durable Objects, with a Hono API and a Rea
 - **Customer chat:** pick a delivery problem and a language on the home page. Each start creates a new synthetic shipment and opens its chat.
 - **Ops console:** [`/console`](https://dellivery-rescue.aayushkumbharkar53.workers.dev/console). The demo access key is supplied with the submission, never in this repository.
 - **Safe by construction:** demo cases live in their own tenant (`dellivery-demo`). Its TMS is a simulator inside the Worker, so nothing done there reaches a real TMS or a real customer. The language model is the deterministic mock.
-- **Evaluator API:** enabled at `/api/eval/conversations`. It uses the TMS key given in the request and does reach the real TMS sandbox.
+- **Labelled as simulated:** the demo chat and console both say so. There, "verified" means read back from the simulator.
+
+To try it: start a chat, ask for "tomorrow evening" (or another day if tomorrow is a Sunday), then open the same AWB in the console, take the chat over, reply and release it.
 
 This is a demo, not a validated production deployment.
+
+### Evaluator API
+
+**Enabled** on the live site. It uses the TMS key in the request, so confirmed actions are **real writes** to that TMS sandbox. The key is stored encrypted and never logged.
+
+```bash
+curl -X POST https://dellivery-rescue.aayushkumbharkar53.workers.dev/api/eval/conversations \
+  -H "content-type: application/json" \
+  -d '{"awb": "<AWB>", "tms_api_key": "<TMS_API_KEY>"}'
+# {"conversation_id": "cv_...", "messages": [{"text": "..."}]}
+
+curl -X POST https://dellivery-rescue.aayushkumbharkar53.workers.dev/api/eval/conversations/<conversation_id>/messages \
+  -H "content-type: application/json" \
+  -d '{"text": "tomorrow evening"}'
+# {"messages": [{"text": "..."}]}
+```
+
+Errors are `{"error": {"code", "message"}}`: 400 invalid body, 401 key refused by the TMS, 404 unknown AWB or conversation.
 
 ## Status (2026-12-27)
 
@@ -26,7 +46,7 @@ This is a demo, not a validated production deployment.
 | 5 | Customer web chat over signed, expiring links | Implemented |
 | 6 | Ops console | Implemented |
 | 7 | Good-to-have and bonus work | **In progress, not complete** (see [Open work](#open-work)) |
-| 8 | Hardening and validation of a deployment | Not started; a public demo is deployed (below) |
+| 8 | Hardening and validation of a deployment | Not started; a public demo is deployed ([above](#live-demo)) |
 
 "Implemented" means built and covered by local tests. It has not been validated in production.
 
@@ -56,6 +76,7 @@ This is a demo, not a validated production deployment.
 | Part | State |
 |---|---|
 | Language model | The default provider is a **deterministic mock** (`LLM_PROVIDER=mock`). A Workers AI provider exists and was evaluated in Stage 4, but it is not enabled |
+| Public demo | Synthetic shipments and a **simulated TMS** inside the Worker |
 | TMS | The real HTTP client is written for the sandbox TMS. Automated tests use a fake TMS. Earlier stages ran against the live sandbox; the current version has not |
 | Webhooks | The receiving endpoint exists; **no webhook is registered** with the TMS |
 | WhatsApp / SMS | **Not integrated.** Openers and reminders are stored in the web chat; nothing is delivered to a phone, and links are shared by an operator |
@@ -66,11 +87,13 @@ This is a demo, not a validated production deployment.
 
 | Check | Result |
 |---|---|
-| `npm test` | 1,778 passed, 0 failed |
+| `npm test` | 1,783 passed, 0 failed |
 | Typecheck and production build (dry run) | Passed |
 | Held-out paraphrases, mock model | 4 of 8 correct, engine and API alike; 0 forbidden actions |
 | Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
-| Playwright and live sandbox tests | **Not run** on this version |
+| Live site, real browser | Passed: home page, console login, filters, metrics, case view, takeover and release, chat to a verified (simulated) booking |
+| Evaluator API, live | Refusals only (missing key, rejected key, unknown conversation). A full conversation with a valid TMS key is **not tested** live |
+| Playwright suite and live sandbox tests | **Not run** on this version |
 
 Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).
 

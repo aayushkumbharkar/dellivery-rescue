@@ -68,7 +68,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
   const act = (action: Record<string, unknown>) =>
     run(async () => {
       const r = await once(JSON.stringify(action), (requestId) => api<{ outcome: string; code: string | null; unresolved: boolean }>(`/cases/${caseId}/actions`, { requestId, action }));
-      if (r.outcome === "verified") return "Verified on the TMS.";
+      if (r.outcome === "verified") return operator.demo ? "Verified on the simulated TMS." : "Verified on the TMS.";
       if (r.unresolved) return `Not confirmed yet${r.code ? ` (${r.code})` : ""}: it may still go through. It is checked again automatically; do not tell the customer it is done or that it failed.`;
       return `Not done: ${r.outcome}${r.code ? ` (${r.code})` : ""}. Do not tell the customer it is done.`;
     });

@@ -50,6 +50,7 @@ export function LandingPage() {
       <header className="lp-top">
         <strong>Dellivery Rescue</strong>
         <nav aria-label="Main">
+          <a href="#how">How it works</a>
           <a href="#chat">Customer chat</a>
           <a href="/console">Ops console</a>
           <a href="https://github.com/aayushkumbharkar/dellivery-rescue">Source code</a>
@@ -104,7 +105,7 @@ export function LandingPage() {
           </form>
         </section>
 
-        <section className="lp-steps">
+        <section className="lp-steps" id="how">
           <h2>What happens in a rescue</h2>
           <ol>
             <li>

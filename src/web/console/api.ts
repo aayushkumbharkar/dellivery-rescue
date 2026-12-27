@@ -3,6 +3,8 @@ export interface Operator {
   id: string;
   displayName: string;
   role: "ops_agent" | "ops_lead" | "admin";
+  /** The public demo: every shipment and TMS answer is simulated. */
+  demo?: boolean;
 }
 export interface CaseRow {
   id: string;
