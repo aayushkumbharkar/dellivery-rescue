@@ -88,6 +88,7 @@ Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the I
 ### Guest console (28 December 2026)
 
 - **[ASSUMPTION] Entry without a key.** `POST /api/console/guest` creates a separate `ops_agent` in `dellivery-demo` for each visitor. M5.6 still holds: every other console route answers 401 without a session. The request body is not read, and a valid session is never replaced.
+- **Operator sign-in has its own page.** Without a session, `/console` shows only the demo entry; operators use `/console/operator-login`. This only tidies the public page: the login API is unchanged and is what protects access.
 - **How a guest is recognised.** By the user id prefix `gst_`, which only the server assigns, so no migration was needed. Each request checks the stored tenant, role and creation time (two hours) and `DEMO_ENABLED`, whatever the session token says.
 - **[ASSUMPTION] Limits.** 10 sessions an hour per network (an IPv4 address or IPv6 /64) and 200 overall; 30 changes a minute per guest and 600 per ten minutes overall. The address is used only as a keyed hash that names a counter.
 - **Why a Durable Object counts.** Cloudflare's rate-limit binding counts per location and is documented as approximate, so it cannot hold an overall limit. SQLite Durable Objects are available on the Free plan and count exactly. Without the limiter, guests are refused.

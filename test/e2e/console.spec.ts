@@ -95,9 +95,10 @@ async function ingest(reason = "CUSTOMER_NOT_REACHABLE", language = "en") {
   return n;
 }
 async function signIn(page: Page, role: "ops_agent" | "ops_lead") {
-  await page.goto(`${BASE}/console`);
+  await page.goto(`${BASE}/console/operator-login`);
   await page.getByLabel("Access key").fill(keys[role]);
   await page.getByRole("button", { name: "Sign in" }).click();
+  await expect(page).toHaveURL(`${BASE}/console`);
   await expect(page.getByText(`Synthetic ${role} (${role})`)).toBeVisible();
 }
 /** Applies one AWB filter until the webhook's background ingest is visible, then opens the case. */
@@ -127,7 +128,9 @@ const say = async (customer: Page, text: string) => {
 };
 
 test("a wrong access key signs nobody in; signing out ends the session", async ({ page }) => {
-  await page.goto(`${BASE}/console`);
+  await page.goto(`${BASE}/console/operator-login`);
+  await expect(page.getByRole("heading", { name: "Operator sign in" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open demo console" })).toHaveCount(0);
   await page.getByLabel("Access key").fill("drk_wrong");
   await page.getByRole("button", { name: "Sign in" }).click();
   await expect(page.getByRole("alert")).toContainText("Sign in required");
@@ -135,9 +138,41 @@ test("a wrong access key signs nobody in; signing out ends the session", async (
   await page.reload();
   await expect(page.getByText("Synthetic ops_agent (ops_agent)")).toBeVisible();
   await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.getByLabel("Access key")).toBeVisible();
-  await page.reload();
-  await expect(page.getByLabel("Access key")).toBeVisible();
+  for (const again of [false, true]) {
+    if (again) await page.reload();
+    await expect(page.getByRole("button", { name: "Open demo console" })).toBeVisible();
+    await expect(page.getByLabel("Access key")).toHaveCount(0);
+  }
+});
+
+test("a signed-in operator is never turned into a guest", async ({ page, context }) => {
+  // This tab still shows the demo entry when the operator signs in elsewhere in the same browser.
+  const stale = await context.newPage();
+  watch(stale);
+  await stale.goto(`${BASE}/console`);
+  await expect(stale.getByRole("button", { name: "Open demo console" })).toBeVisible();
+  await signIn(page, "ops_agent");
+  const session = async () => (await context.cookies(`${BASE}/api/console`)).find((c) => c.name === "dr_ops")?.value;
+  const before = await session();
+  expect(before).toBeTruthy();
+
+  await stale.getByRole("button", { name: "Open demo console" }).click();
+  await expect(stale.getByText("Synthetic ops_agent (ops_agent)")).toBeVisible();
+  await stale.goto(`${BASE}/`);
+  await stale.getByRole("button", { name: "Open demo console" }).click();
+  await expect(stale).toHaveURL(`${BASE}/console`);
+  await expect(stale.getByText("Synthetic ops_agent (ops_agent)")).toBeVisible();
+  await expect(stale.getByText(/Demo guest/)).toHaveCount(0);
+  expect((await session()) === before).toBe(true);
+});
+
+test("a demo guest can still sign in as an operator on the operator route", async ({ page }) => {
+  await page.goto(`${BASE}/console`);
+  await page.getByRole("button", { name: "Open demo console" }).click();
+  await expect(page.getByText(/Demo guest \(ops_agent\)/)).toBeVisible();
+  await signIn(page, "ops_agent");
+  await page.goto(`${BASE}/console`);
+  await expect(page.getByText("Synthetic ops_agent (ops_agent)")).toBeVisible();
 });
 
 test("queue filters narrow the list", async ({ page }) => {

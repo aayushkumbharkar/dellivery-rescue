@@ -7,7 +7,8 @@ import { Queue } from "./Queue";
 import { errorText, Problem, row } from "./ui";
 import "./console.css";
 
-export function ConsoleApp() {
+/** `operatorLogin`: the access-key sign-in route. Without it, a visitor without a session is offered only the demo. */
+export function ConsoleApp({ operatorLogin = false }: { operatorLogin?: boolean }) {
   const [operator, setOperator] = useState<Operator | null | undefined>(undefined);
   const [tab, setTab] = useState<"queue" | "metrics">("queue");
   const [caseId, setCaseId] = useState<string | null>(null);
@@ -23,14 +24,15 @@ export function ConsoleApp() {
       });
   }, []);
 
+  // A demo guest who opens the operator route can still sign in as an operator.
+  const signedIn = operator && !(operatorLogin && operator.guest) ? operator : null;
+  const signedOut = operator !== undefined && !signedIn;
+
   const login = (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const accessKey = String(new FormData(ev.currentTarget).get("accessKey") ?? "").trim();
-    api<{ operator: Operator }>("/login", { accessKey })
-      .then((r) => {
-        setOperator(r.operator);
-        setError(null);
-      })
+    api("/login", { accessKey })
+      .then(() => window.location.replace("/console"))
       .catch((e) => setError(errorText(e)));
   };
   const openDemo = () => {
@@ -58,7 +60,7 @@ export function ConsoleApp() {
       </header>
       <Problem text={error} />
       {operator === undefined && <p>Loading…</p>}
-      {operator === null && (
+      {signedOut && !operatorLogin && (
         <div className="ops-login">
           <h2>Try the demo</h2>
           <p>{DEMO_NOTICE}</p>
@@ -67,7 +69,7 @@ export function ConsoleApp() {
           </button>
         </div>
       )}
-      {operator === null && (
+      {signedOut && operatorLogin && (
         <form onSubmit={login} className="ops-login">
           <h2>Operator sign in</h2>
           <p>Enter the operator access key you were given. It starts with “drk_”.</p>
@@ -77,7 +79,7 @@ export function ConsoleApp() {
           <button type="submit">Sign in</button>
         </form>
       )}
-      {operator && (
+      {signedIn && (
         <>
           <nav style={row}>
             <button type="button" aria-current={tab === "queue" ? "page" : undefined} onClick={() => (setTab("queue"), setCaseId(null))}>
@@ -87,18 +89,18 @@ export function ConsoleApp() {
               Metrics
             </button>
             <span>
-              {operator.displayName} ({operator.role}){operator.guest ? ", session ends 2 hours after it started" : ""}
+              {signedIn.displayName} ({signedIn.role}){signedIn.guest ? ", session ends 2 hours after it started" : ""}
             </span>
             <button type="button" onClick={logout}>
               Sign out
             </button>
           </nav>
-          {operator.demo && (
+          {signedIn.demo && (
             <p className="ops-demo">
               <strong>{DEMO_NOTICE}</strong> “Verified” means checked on the simulated TMS. No real TMS or customer is involved.
             </p>
           )}
-          {caseId ? <CaseDetail caseId={caseId} operator={operator} onBack={() => setCaseId(null)} /> : tab === "queue" ? <Queue onOpen={setCaseId} /> : <MetricsPanel />}
+          {caseId ? <CaseDetail caseId={caseId} operator={signedIn} onBack={() => setCaseId(null)} /> : tab === "queue" ? <Queue onOpen={setCaseId} /> : <MetricsPanel />}
         </>
       )}
     </main>

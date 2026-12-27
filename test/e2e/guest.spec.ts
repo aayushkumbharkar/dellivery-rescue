@@ -5,6 +5,23 @@ import { expect, test } from "@playwright/test";
 test.use({ baseURL: "http://localhost:8788" });
 const NOTICE = "Demo environment: other visitors may see and change the same synthetic cases and conversations. Do not enter real customer details.";
 
+test("without a session, /console offers only the demo", async ({ browser }) => {
+  const fresh = await browser.newContext({ baseURL: "http://localhost:8788" });
+  const page = await fresh.newPage();
+  await page.goto("/console");
+  await expect(page.getByRole("button", { name: "Open demo console" })).toBeVisible();
+  await expect(page.getByText(NOTICE)).toBeVisible();
+  await expect(page.getByRole("main").getByRole("button")).toHaveCount(1);
+  await expect(page.locator("form, input")).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Ops console" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Try the demo" })).toBeVisible();
+  await expect(page.getByText("Operator sign in")).toHaveCount(0);
+  await expect(page.getByLabel("Access key")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Sign in" })).toHaveCount(0);
+  await expect(page.locator('a[href*="operator-login"]')).toHaveCount(0);
+  await fresh.close();
+});
+
 test("a visitor opens the demo console, works a case and signs out without affecting another visitor", async ({ page, browser }) => {
   const started = await page.request.post("/api/demo/chats", { data: { reason: "CUSTOMER_NOT_REACHABLE", language: "en" } });
   const { awb } = (await started.json()) as { awb: string };
@@ -24,7 +41,6 @@ test("a visitor opens the demo console, works a case and signs out without affec
   const second = await browser.newContext({ baseURL: "http://localhost:8788" });
   const other = await second.newPage();
   await other.goto("/console");
-  await expect(other.getByLabel("Access key")).toBeVisible();
   await other.getByRole("button", { name: "Open demo console" }).click();
   await expect(other.getByText(/Demo guest \(ops_agent\)/)).toBeVisible();
 
@@ -38,7 +54,8 @@ test("a visitor opens the demo console, works a case and signs out without affec
   await expect(page.getByText("Released.")).toBeVisible();
 
   await page.getByRole("button", { name: "Sign out" }).click();
-  await expect(page.getByLabel("Access key")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Open demo console" })).toBeVisible();
+  await expect(page.getByLabel("Access key")).toHaveCount(0);
   await other.reload();
   await expect(other.getByText(/Demo guest \(ops_agent\)/)).toBeVisible();
   await second.close();

@@ -95,7 +95,7 @@ Errors are `{"error": {"code", "message"}}`: 400 invalid body, 401 key refused b
 | Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
 | Live site, real browser | Passed: home page, console login, filters, metrics, case view, takeover and release, chat to a verified (simulated) booking |
 | Evaluator API, live | Refusals only (missing key, rejected key, unknown conversation). A full conversation with a valid TMS key is **not tested** live |
-| Playwright suite, local Worker | 33 passed, 0 failed |
+| Playwright suite, local Worker | 36 passed, 0 failed |
 | Live sandbox tests | **Not run** on this version |
 
 Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).
@@ -153,7 +153,7 @@ On Windows, start the tests from a path with an uppercase drive letter (`C:\...`
 
 `GET /api/health` shows that the Worker runs. `GET /api/ready` lists the **names** of missing or invalid settings.
 
-There are no default operator accounts. `npm run operator:provision` creates one in an existing tenant and prints its access key once; usage is at the top of [the script](scripts/provision-operator.mjs).
+There are no default operator accounts. `npm run operator:provision` creates one in an existing tenant and prints its access key once. Operators sign in at `/console/operator-login`; `/console` offers visitors only the demo. Usage is at the top of [the script](scripts/provision-operator.mjs).
 
 ## Commands
 
