@@ -4,9 +4,9 @@ import { provisionOperator, type OperatorRole } from "../../../src/worker/consol
 import { ensureTenant } from "../../../src/worker/tms/client-factory";
 import { post, rig, WED_10_IST } from "./eval-rig";
 
-export async function consoleRig(o: { tenant?: string; role?: OperatorRole } = {}) {
+export async function consoleRig(o: { tenant?: string; role?: OperatorRole; kind?: "production" | "evaluator" } = {}) {
   const r = rig({ tenant: o.tenant ?? `tnt_ops_${crypto.randomUUID().slice(0, 12)}` });
-  await ensureTenant(env.DB, r.tenant, "evaluator", "Evaluator", WED_10_IST, "EVAL_TENANT_ID");
+  await ensureTenant(env.DB, r.tenant, o.kind ?? "evaluator", "Evaluator", WED_10_IST, "EVAL_TENANT_ID");
   const login = async (role: OperatorRole) => {
     const op = await provisionOperator(env.DB, r.e.IDENTITY_HMAC_KEY!, { tenantId: r.tenant, email: `${crypto.randomUUID()}@ops.test`, displayName: "Synthetic Operator", role, now: WED_10_IST });
     const res = await r.app.request("/api/console/login", post({ accessKey: op.accessKey }), r.e);

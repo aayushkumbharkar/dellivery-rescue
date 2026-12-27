@@ -26,6 +26,8 @@ export interface KnownSensitiveValues {
 export interface ExtractionContext {
   awaitingField: CapturableField | null;
   knownValues: KnownSensitiveValues;
+  /** Address values given earlier in this conversation (draft or pending readback). */
+  givenAddress?: { line1?: string | null; landmark?: string | null; pincode?: string | null };
 }
 
 export type TokenKind = "LINE1" | "LANDMARK" | "PIN" | "PHONE" | "EMAIL" | "NAME" | "CITY" | "NUM";
@@ -203,6 +205,9 @@ export function extractSensitive(text: string, ctx: ExtractionContext): Extracti
   }
 
   // 3. Generic masking.
+  for (const [kind, v] of [["LINE1", ctx.givenAddress?.line1], ["LANDMARK", ctx.givenAddress?.landmark], ["PIN", ctx.givenAddress?.pincode]] as const) {
+    if (v && v.trim().length >= 3) sanitized = replaceAllCI(sanitized, v.trim(), tk.token(kind, v.trim()));
+  }
   sanitized = maskGeneric(sanitized, tk, ctx.knownValues);
 
   // 4. Withhold address-like text that was not parsed with high confidence.

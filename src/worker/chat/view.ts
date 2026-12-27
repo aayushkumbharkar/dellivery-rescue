@@ -48,6 +48,7 @@ export async function chatView(env: AppEnv, repo: ConversationRepository, row: C
     phase,
     addressFields,
     addressExpected: expected,
+    readback: phase === "confirm" ? row.version : null,
     messages: messages
       .filter((m) => m.sender !== "system")
       .map((m) => ({ id: m.id, from: m.sender === "operator" ? "team" : m.sender === "customer" ? "customer" : "agent", text: m.text, language: m.language, at: m.createdAt })),

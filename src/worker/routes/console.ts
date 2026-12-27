@@ -8,6 +8,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { createLogger } from "../../domain/logging/logger";
 import { decryptField } from "../../domain/privacy/crypto";
+import { isAddressReadback } from "../../domain/conversation/templates";
 import { istDate, isValidCalendarDate, systemClock } from "../../domain/time/ist";
 import { LanguageSchema } from "../../shared/contracts/domain";
 import {
@@ -26,6 +27,7 @@ import { computeMetrics } from "../console/metrics";
 import { chatLinkPath, createChatLink, DEFAULT_CHAT_LINK_TTL_MS } from "../chat/link";
 import { operatorAction, OperatorActionSchema } from "../console/operator-actions";
 import { operatorSend } from "../console/operator-send";
+import { startCaseChat } from "../console/start-chat";
 import { takeoverBlocker } from "../console/takeover-rules";
 import { auditStmt, getCase, listBrands, listCases, metricFacts, shipmentTimeline, type CaseDetailRow, type CaseFilters } from "../db/console-repo";
 import { ConversationRepository, type ConversationRow } from "../db/conversation-repo";
@@ -60,6 +62,13 @@ const MESSAGES: Record<string, string> = {
   NOT_SERVICEABLE: "That pincode is not serviceable",
   SERVICEABILITY_UNKNOWN: "Serviceability could not be checked; nothing was written",
   CREDENTIAL_UNAVAILABLE: "No usable TMS credential for this case",
+  CASE_SUPERSEDED: "There is a newer failed delivery for this shipment; open that case",
+  OPT_OUT_LOCAL_ONLY: "The opt-out is recorded here and nothing more will be sent, but the TMS could not be told: no usable credential",
+  NDR_NOT_FOUND: "The TMS has no failed delivery for this shipment",
+  CHAT_NEEDS_REVIEW: "This case needs review: take over the conversation first, then create the link",
+  TMS_UNAVAILABLE: "The TMS did not answer; nothing was sent. Try again",
+  TMS_RATE_LIMITED: "The TMS request limit is reached; try again shortly",
+  PROVIDER_UNAVAILABLE: "The language service is not configured; no chat was started",
   NO_CONTACT_IDENTITY: "No phone identity is on record, so an opt-out cannot be recorded; nothing was changed",
 };
 
@@ -213,18 +222,35 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
   });
 
   // M6: a link acts as the customer and shows the chat unmasked, so it needs the reveal roles.
-  r.post("/conversations/:id/link", async (c) => {
+  const linkRefusal = (c: Ctx) => {
+    const { role } = c.get("operator");
+    if (role !== "ops_lead" && role !== "admin") return fail(c, 403, "FORBIDDEN");
+    return isBase64Key32(c.env.CHAT_LINK_SECRET) ? null : fail(c, 503, "CONFIG_INVALID");
+  };
+  const issueLink = async (c: Ctx, conversationId: string) => {
     const op = c.get("operator");
-    if (op.role !== "ops_lead" && op.role !== "admin") return fail(c, 403, "FORBIDDEN");
-    if (!isBase64Key32(c.env.CHAT_LINK_SECRET)) return fail(c, 503, "CONFIG_INVALID");
-    const conv = await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).get(op.tenantId, c.req.param("id"));
-    if (!conv) return fail(c, 404, "CONVERSATION_NOT_FOUND");
     const now = depsFor().clock.now();
     const expiresAt = now + DEFAULT_CHAT_LINK_TTL_MS;
-    const token = await createChatLink(c.env.CHAT_LINK_SECRET!, { tenantId: op.tenantId, conversationId: conv.id }, expiresAt);
+    const token = await createChatLink(c.env.CHAT_LINK_SECRET!, { tenantId: op.tenantId, conversationId }, expiresAt);
     // Audit first: a link that cannot be recorded is not handed out. The token is never stored or logged.
-    await auditStmt(c.env.DB, { tenantId: op.tenantId, actorId: op.id, action: "console.chat_link_issued", targetType: "conversation", targetId: conv.id, detail: { expires_at: expiresAt }, at: now }).run();
-    return c.json({ path: chatLinkPath(token), expiresAt });
+    await auditStmt(c.env.DB, { tenantId: op.tenantId, actorId: op.id, action: "console.chat_link_issued", targetType: "conversation", targetId: conversationId, detail: { expires_at: expiresAt }, at: now }).run();
+    return { path: chatLinkPath(token), expiresAt };
+  };
+
+  r.post("/conversations/:id/link", async (c) => {
+    const refused = linkRefusal(c);
+    if (refused) return refused;
+    const conv = await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).get(c.get("operator").tenantId, c.req.param("id"));
+    return conv ? c.json(await issueLink(c, conv.id)) : fail(c, 404, "CONVERSATION_NOT_FOUND");
+  });
+
+  /** Starts the case's customer chat (or finds the one it has) and returns its link. Sends nothing itself. */
+  r.post("/cases/:caseId/chat", async (c) => {
+    const refused = linkRefusal(c);
+    if (refused) return refused;
+    const res = await startCaseChat(c.env, depsFor(), c.get("operator"), c.req.param("caseId"));
+    if (!res.ok) return fail(c, res.status, res.code);
+    return c.json({ conversationId: res.conversationId, started: res.started, ...(await issueLink(c, res.conversationId)) });
   });
 
   r.post("/conversations/:id/messages", async (c) => {
@@ -242,7 +268,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (!q.success) return fail(c, 400, "BAD_REQUEST");
     const now = depsFor().clock.now();
     const f = await metricFacts(c.env.DB, c.env.DATA_ENCRYPTION_KEY!, c.get("operator").tenantId, { brandId: q.data.brandId, ...range(q.data) });
-    return c.json({ range: { from: q.data.from ?? null, to: q.data.to ?? null }, metrics: computeMetrics(f.facts, { today: istDate(now), deliverySignalSeen: f.deliverySignalSeen, costMicroUsd: f.costMicroUsd }) });
+    return c.json({ range: { from: q.data.from ?? null, to: q.data.to ?? null }, metrics: computeMetrics(f.facts, { today: istDate(now), costMicroUsd: f.costMicroUsd }) });
   });
 
   r.all("*", (c) => fail(c, 404, "NOT_FOUND"));
@@ -251,7 +277,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
 
 // ---------------------------------------------------------------- case view
 
-/** Conversations whose free text may be an address: inbound text is withheld when masked. */
+/** Conversations whose free text may be an address: inbound text and address readbacks are withheld when masked. */
 function collectsAddress(row: CaseDetailRow, conv: ConversationRow, addressAction: boolean): boolean {
   const f = JSON.parse(conv.collected_fields_json) as Record<string, unknown>;
   return (
@@ -270,7 +296,7 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
     : null;
 
   const ledger = new D1ActionLedger(env.DB, dataKey);
-  const ids = (await env.DB.prepare("SELECT id FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? ORDER BY created_at, rowid LIMIT 15").bind(t, row.shipment_id).all<{ id: string }>()).results;
+  const ids = (await env.DB.prepare("SELECT id FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 15").bind(t, row.shipment_id).all<{ id: string }>()).results.reverse();
   const records = (await Promise.all(ids.map((a) => ledger.get(a.id)))).filter((a) => a !== null);
 
   // Every value known for this case, so none of them survives masking.
@@ -311,7 +337,7 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
         direction: m.direction,
         sender: m.sender,
         at: m.createdAt,
-        text: masked ? maskMessage(m.text, sensitive, addressy && m.direction === "inbound") : m.text,
+        text: masked ? maskMessage(m.text, sensitive, addressy && (m.direction === "inbound" || isAddressReadback(m.text))) : m.text,
       })),
     });
   }

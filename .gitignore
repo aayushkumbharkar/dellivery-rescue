@@ -10,6 +10,7 @@ secrets/
 
 # Raw pilot data (contains customer PII) — local only until sharing/PII review
 data/raw/
+data/raw
 reference/source-archives/dellivery_pack_v1.1.zip
 reference/source-archives/dellivery_pack*.zip
 reference/extracted/pilot_pack/

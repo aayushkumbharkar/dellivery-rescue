@@ -74,9 +74,9 @@ export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
     const row = await load(c);
     return row ? c.json(ChatViewSchema.parse(await chatView(c.env, repoFor(c.env), row)), 200) : notFound(c);
   };
-  const turn = async (c: Context<Vars>, text: string) => {
+  const turn = async (c: Context<Vars>, text: string, readback?: number) => {
     const { tenantId, conversationId } = c.get("link");
-    const res = await handleMessage(c.env, deps, tenantId, conversationId, text);
+    const res = await handleMessage(c.env, deps, tenantId, conversationId, text, readback);
     return res.kind === "error" ? serviceError(c, res) : respond(c);
   };
 
@@ -87,7 +87,7 @@ export function chatRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (!parsed.success) return badRequest(c, parsed.error.issues.map((i) => i.path.join(".")));
     if (parsed.data.text.length > MAX_MESSAGE_CHARS) return c.json(errorBody("MESSAGE_TOO_LONG"), 400);
     if (!(await load(c))) return notFound(c);
-    return turn(c, parsed.data.text);
+    return turn(c, parsed.data.text, parsed.data.readback);
   });
 
   r.post("/stop", async (c) => {

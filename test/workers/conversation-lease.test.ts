@@ -97,7 +97,10 @@ describe("fenced D1 turn lease", () => {
     const msgs = await repo().listMessages(r.tenant, id);
     expect(msgs.filter((m) => m.direction === "inbound").map((m) => m.text)).toEqual(["tomorrow morning please"]); // B's only
     expect(msgs.at(-1)!.text).toMatch(/morning/); // B's readback is the latest agent message
-    expect(msgs.some((m) => /evening/.test(m.text))).toBe(false); // nothing from A
+    // Nothing from A, whatever the opener says: the opener, then B's message and B's own reply, and no more.
+    expect(msgs.map((m) => m.direction)).toEqual(["outbound", "inbound", "outbound"]);
+    expect(msgs[2]!.text).toBe((newer as unknown as { messages: string[] }).messages[0]);
+    expect(msgs.slice(1).some((m) => /evening/.test(m.text))).toBe(false);
     expect(await row(r.tenant, id)).toMatchObject({ state: "awaiting_confirmation", version: 1, lease_owner: null });
     await expectConsistent(r.tenant, id, 1);
 

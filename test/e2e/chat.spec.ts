@@ -69,7 +69,7 @@ test.beforeAll(async () => {
   const state = path.join(dir, "state");
   execFileSync("npx", ["wrangler", "d1", "migrations", "apply", "DB", "--local", "--persist-to", state], { stdio: "ignore", env: { ...process.env, CI: "1" } });
   // Own process group, so teardown stops exactly what was started here.
-  worker = spawn("npx", ["wrangler", "dev", "--env-file", envFile, "--port", String(PORT), "--ip", "127.0.0.1", "--persist-to", state], { stdio: "ignore", detached: true });
+  worker = spawn("npx", ["wrangler", "dev", "--env-file", envFile, "--port", String(PORT), "--ip", "127.0.0.1", "--inspector-port", "9331", "--persist-to", state], { stdio: "ignore", detached: true });
   await expect.poll(() => fetch(`${BASE}/api/health`).then((r) => r.status, () => 0), { timeout: 120_000 }).toBe(200);
 });
 

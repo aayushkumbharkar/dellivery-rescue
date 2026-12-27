@@ -87,8 +87,12 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     (await new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!).localState(tenantId, c.shipment_id)).verifiedOptOut;
 
   if (!isOptOut) {
-    if (conv && AGENT_STATES.has(conv.state)) return fail(409, "TAKEOVER_REQUIRED");
-    if (conv?.state === "human_takeover" && conv.takeover_operator_id !== op.id) return fail(409, "HELD_BY_ANOTHER_OPERATOR");
+    // The write is on the shipment, so every case of it counts, not just the one on screen.
+    const newer = await env.DB.prepare("SELECT 1 AS hit FROM ndr_cases WHERE tenant_id = ? AND shipment_id = ? AND attempt_no > ? LIMIT 1").bind(tenantId, c.shipment_id, c.attempt_no).first();
+    if (newer) return fail(409, "CASE_SUPERSEDED");
+    const chats = (await env.DB.prepare("SELECT state, takeover_operator_id AS holder FROM conversations WHERE tenant_id = ? AND shipment_id = ?").bind(tenantId, c.shipment_id).all<{ state: string; holder: string | null }>()).results;
+    if (chats.some((v) => AGENT_STATES.has(v.state))) return fail(409, "TAKEOVER_REQUIRED");
+    if (chats.some((v) => v.state === "human_takeover" && v.holder !== op.id)) return fail(409, "HELD_BY_ANOTHER_OPERATOR");
     if (c.opted_out || conv?.state === "opted_out" || (await suppressed())) return fail(409, "OPTED_OUT");
     const config = await loadActiveBrandConfig(env.DB, tenantId, c.brand_id);
     if (!config.enabledActions[action.type]) return fail(422, "ACTION_DISABLED");
@@ -96,10 +100,11 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
 
   const now = deps.clock.now();
   const key = conv?.credential_id ? await credentialStore(env).getKeyById(tenantId, conv.credential_id, now) : await credentialStore(env).getKey(tenantId, now);
-  if (!key) return fail(503, "CREDENTIAL_UNAVAILABLE");
-  const client = await tmsClientForKey(env, key, "interactive", deps);
+  const client = key ? await tmsClientForKey(env, key, "interactive", deps) : null;
+  // An opt-out is recorded locally below even when the TMS cannot be told.
+  if (!client && !isOptOut) return fail(503, "CREDENTIAL_UNAVAILABLE");
 
-  if (action.type === "address_update") {
+  if (client && action.type === "address_update") {
     const svc = await client.getPincode(action.pincode);
     if (svc.kind !== "ok") return fail(503, "SERVICEABILITY_UNKNOWN");
     if (!svc.value.valid || !svc.value.serviceable) return fail(422, "NOT_SERVICEABLE");
@@ -117,12 +122,19 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     timelineStmt(env.DB, { tenantId, shipmentId: c.shipment_id, caseId, conversationId: conv?.id ?? null, eventType, actor: "operator", detail, at: deps.clock.now() });
 
   if (isOptOut) await recordOptOut(env, deps, op, c, conv?.id ?? null, contactHmac, tl);
+  if (!client) return fail(503, "OPT_OUT_LOCAL_ONLY");
 
+  // The TMS does not enforce its own opt-out flag, and it can be newer than our copy.
+  let tmsOptedOut = false;
   const port: TmsPort = {
-    getShipment: (awb) => client.getShipment(awb),
+    getShipment: async (awb) => {
+      const s = await client.getShipment(awb);
+      if (s.kind === "ok") tmsOptedOut = s.value.opted_out;
+      return s;
+    },
     getPincode: (pin) => client.getPincode(pin),
     // A STOP that lands after the check above still wins over a recovery write.
-    write: async (type, awb, body, idem) => (type !== "opt_out" && (await suppressed()) ? { kind: "rejected", status: 409, code: "OPTED_OUT" } : client.write(type, awb, body, idem)),
+    write: async (type, awb, body, idem) => (type !== "opt_out" && (tmsOptedOut || (await suppressed())) ? { kind: "rejected", status: 409, code: "OPTED_OUT" } : client.write(type, awb, body, idem)),
   };
   const result = await new ActionExecutor(port, new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!), deps.clock).execute({
     tenantId,
@@ -201,6 +213,8 @@ async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c:
     if (action.type !== "opt_out") {
       run("UPDATE ndr_cases SET status = 'resolved', outcome = ?, updated_at = ? WHERE tenant_id = ? AND id = ?", action.type === "reattempt" ? "reattempt_scheduled" : action.type, now, tenantId, c.id);
     }
+  } else if (r.outcome === "needs_human_review" && action.type !== "opt_out") {
+    run("UPDATE ndr_cases SET status = 'needs_ops_review', updated_at = ? WHERE tenant_id = ? AND id = ?", now, tenantId, c.id);
   }
   await env.DB.batch(stmts);
 }

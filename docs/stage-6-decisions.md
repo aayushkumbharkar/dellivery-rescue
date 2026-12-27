@@ -12,12 +12,13 @@
 
 - `POST /api/console/conversations/:id/link` returns `{path: "/c#<token>", expiresAt}` (72 h) for a conversation of the operator's tenant, after writing the audit row. The token is not stored or logged.
 - **[ASSUMPTION]** Only `ops_lead` and `admin` may issue one: whoever holds the link sees the chat unmasked and can answer as the customer.
-- The console UI has no button for it yet.
+- `POST /api/console/cases/:caseId/chat` does the same from a case: it finds the case's chat or starts one with the tenant's stored TMS credential, through the normal `startConversation` checks (eligibility, opt-out, one chat per case). The case page has a button that shows the link and copies it.
+- It refuses, with nothing sent: opted out, RTO verified, finished chat, `CHAT_NEEDS_REVIEW` (take over first), `CASE_SUPERSEDED` (the TMS now has a newer failed delivery).
 
 ## Masking and reveal (M5.2, M6.8)
 
 - Masked at read time; nothing masked is stored. Messages go through the model boundary's tokenizer and guard; address-like text that cannot be parsed is withheld.
-- **[ASSUMPTION]** In conversations that concern an address (reason `ADDRESS_ISSUE`, address collection or an address action), all inbound customer text is withheld in the masked view.
+- **[ASSUMPTION]** In conversations that concern an address (reason `ADDRESS_ISSUE`, address collection or an address action), all inbound customer text and every address readback are withheld in the masked view.
 - **[ASSUMPTION]** Masked view shows: name initials, last 2 phone digits, city, first 3 pincode digits.
 - Reveal needs role `ops_lead` or `admin` and a reason code; the audit row is written before anything is returned.
 - **Limitation:** free text can still name something no rule recognises (for example a relative's name).
@@ -28,6 +29,9 @@
 - **[ASSUMPTION]** Release restores what was interrupted: the agent resumes (`awaiting_reply`) only if the conversation was live; `escalated` / `needs_ops_review` stay so; opted out → `opted_out`; a verified RTO, standing booking or operator write → `verified_closed`; closed NDR → `ineligible`.
 - **[ASSUMPTION]** Only the holder releases; there is no lead override.
 - Suppression, verified writes and RTO are decided inside the release UPDATE.
+- **[ASSUMPTION]** If the holder's own write ended `needs_human_review`, release leaves the conversation in `needs_ops_review`, not with the agent.
+- During a takeover a natural-language opt-out ("do not message me") is honoured like STOP, because no agent reads the message.
+- The open case refreshes every 10 s while masked, so customer replies appear. A revealed case is not refreshed automatically.
 - D1 is authoritative: if releasing the actor fails twice, the release still succeeds and the next customer turn frees the actor.
 - Reminders are not re-armed. Operator messages are stored in the conversation; no channel delivery is made or claimed.
 - **[ASSUMPTION]** Operator text containing refund, discount, free-delivery or cashback wording (4 languages) is refused (M6.3), negations included.
@@ -35,7 +39,11 @@
 ## Operator actions (M5.4)
 
 - Brand `enabledActions`, pincode serviceability, then `ActionExecutor` with `createdBy: "operator"`.
-- A live agent conversation must be taken over first (opt-out excepted).
+- A live agent conversation on ANY case of the shipment must be taken over first (opt-out excepted).
+- Recovery writes go to the shipment's newest case only (`CASE_SUPERSEDED` otherwise).
+- An unresolved write (`needs_human_review`) sets the case to `needs_ops_review`.
+- The TMS's own opt-out flag, read just before the write, also refuses a recovery write.
+- An opt-out is recorded locally even with no usable TMS credential (`503 OPT_OUT_LOCAL_ONLY`).
 - **[ASSUMPTION], conflicts with Stage 2 P1:** the console refuses recovery writes after an opt-out (CLAUDE.md invariant 3), although the ledger and guards still permit operator writes. Needs an owner decision.
 - RTO needs `confirm: true`. TMS `note` / `reason` are fixed strings, never operator free text.
 - Each request id executes once. A repeat by the same operator with the same content returns the stored outcome (actions: from a `console.action_completed` audit row, without the payment link; messages: the stored message id). Different content, another operator, or a request with no recorded completion (still running, or failed part-way) gets `409 DUPLICATE_REQUEST`; check the case before sending it again with a new id. The UI keeps one id per submission until it gets an answer below 500.
@@ -46,17 +54,26 @@
 
 Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the IST date range.
 
-- **Rescued is effectively unmeasurable today.** No delivered status has been observed on the TMS (Q-T8), no poller reads shipments after closure and nothing writes `delivery_outcome`. With no delivered signal the API returns `null` / `unavailable`, never 0. If a later read shows `DELIVERED`, the count is labelled partial coverage (a lower bound). A booking alone is never a rescue.
-- **[ASSUMPTION]** Delivered = TMS status `DELIVERED` (any case). One delivery rescues only the latest booked attempt of the shipment.
+- **Rescued is effectively unmeasurable today.** No delivered status has been observed on the TMS (Q-T8), no poller reads shipments after closure and nothing writes `delivery_outcome`. If no booked shipment of the selected cohort has been read as delivered, the API returns `null` / `unavailable`, never 0. If a later read shows `DELIVERED`, the count is labelled partial coverage (a lower bound). A booking alone is never a rescue.
+- **[ASSUMPTION]** Delivered = TMS status `DELIVERED` (any case). One delivery rescues only the latest booked attempt of the shipment, also when that attempt is outside the date range.
 - **[ASSUMPTION]** Rescue rate = rescued ÷ cases. Reattempt success = rescued ÷ reattempts whose date has passed (address-only updates have no date and are excluded).
 - **[ASSUMPTION]** Contact confirmed = the customer replied (link opens are not tracked), so it equals "engaged".
 - **[ASSUMPTION]** Median averages the two middle values; p90 is nearest-rank. Resolution time starts at case creation.
+- An RTO we verified is never also counted as reported by the TMS; one reported by the TMS counts once per shipment.
+- Resolved: a `needs_human_review` action blocks it only until a later verified action.
 - RTO share of cases is shown; RTO rate *impact* needs a cohort denominator we do not have.
 - Cost uses `cost_events`; nothing writes them yet, so cost shows n/a.
 
 ## Limits
 
 - **[ASSUMPTION]** "Silent mid-flow" = the customer replied, then nothing for 4 hours.
-- The case view reads at most 3 conversations, 15 ledger actions and 500 timeline events (D1 Free: 50 queries per request).
+- The case view reads at most 3 conversations, the newest 15 ledger actions and 500 timeline events (D1 Free: 50 queries per request).
 - Metrics load the whole cohort into the Worker; the Free CPU limit at pilot volume is unmeasured.
+- All chats of a tenant share its TMS key: 20 requests a minute, 5 to 7 per customer turn. Beyond about 3 customer turns a minute a turn waits a few seconds and is then refused: nothing is recorded and the customer sends it again.
+- When the cron recovers an interrupted write it records the outcome on the timeline (`stage: recovery`) and updates the shipment and case. The intermediate ledger states (pending, in flight, unknown) are shown in the action ledger, not on the timeline.
+- Recovery never re-sends a write after an RTO (`failed`, `RTO_TERMINAL`), and a recovered booking never overwrites a verified RTO in our copy. After an opt-out it may still complete a write that was already running, as Stage 2 P1 allows. **Needs an owner decision:** the live agent turn and the console both refuse in that case.
+- Recovery handles at most 4 actions per cron run (every 5 minutes) to stay within the D1 query limit. One that throws is logged and does not stop the others. If the timeline / case update itself fails after the ledger row is final, it is not retried.
+- An action of another tenant is recovered with that tenant's own credential, never the deployment key; with no usable credential it goes to `needs_human_review` without a TMS call.
+- A natural-language opt-out during a takeover uses the agent's own lexicon, so "don't call me before 5 pm" also counts as an opt-out. **Needs an owner decision** if that is too broad.
+- The agent re-checks takeover (in D1, then with the actor) and opt-out immediately before each write.
 - A takeover during a turn whose TMS write already landed leaves the ledger verified but that turn uncommitted (Stage 3 behaviour, unchanged).

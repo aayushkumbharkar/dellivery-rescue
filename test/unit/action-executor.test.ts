@@ -168,6 +168,17 @@ describe("Stage 2 ledger semantics", () => {
     expect(tms.requestLog.filter((x) => x.op === "write:rto").map((x) => x.key)).toEqual(["dr1-stale"]);
   });
 
+  it("a stale booking is not re-sent once the TMS shows an RTO", async () => {
+    const claimed = await ledger.create({
+      ...base, actionType: "reattempt", idempotencyKey: "dr1-after-rto", payloadHash: "e".repeat(64), actionVersion: 1,
+      payload: { date: "2026-12-24", slot: "afternoon", note: "x" }, leaseUntil: clock.now() + 1000, now: clock.now(),
+    });
+    await tms.write("rto", "AWB1", { reason: "Customer says not ordered" }, "elsewhere");
+    clock.advance(5_000);
+    expect(await exec.recover(claimed.id)).toMatchObject({ outcome: "failed", code: "RTO_TERMINAL" });
+    expect(tms.requestLog.filter((x) => x.op === "write:reattempt")).toHaveLength(0);
+  });
+
   it("two workers recovering the same stale action: only one claims it", async () => {
     const claimed = await ledger.create({
       ...base, actionType: "rto", idempotencyKey: "dr1-race", payloadHash: "c".repeat(64), actionVersion: 1,

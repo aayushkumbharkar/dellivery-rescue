@@ -15,10 +15,14 @@ export interface CaseFacts {
   hasInbound: boolean;
   politeClosedAt: number | null;
   verified: { type: VerifiedType; at: number; date: string | null }[];
-  needsReview: boolean;
+  /** A later attempt of the same shipment has its own verified booking (it may be outside the cohort). */
+  laterBooking: boolean;
+  lastReviewAt: number | null;
   shipmentStatus: string;
   /** When a TMS read showed the shipment delivered. A booking is never a rescue (M4.5). */
   deliveredAt: number | null;
+  /** We verified an RTO on this shipment, on any of its cases. */
+  rtoByUs: boolean;
   suppressed: boolean;
   escalationTriggers: string[];
 }
@@ -59,25 +63,29 @@ const distribution = (v: number[]): Distribution => ({ count: v.length, median: 
 
 const booking = (f: CaseFacts) => f.verified.filter((v) => v.type === "reattempt" || v.type === "address_update");
 
-export function computeMetrics(facts: readonly CaseFacts[], o: { today: string; deliverySignalSeen: boolean; costMicroUsd: number | null }): Metrics {
+export function computeMetrics(facts: readonly CaseFacts[], o: { today: string; costMicroUsd: number | null }): Metrics {
   const count = (p: (f: CaseFacts) => boolean) => facts.filter(p).length;
   const booked = facts.filter((f) => booking(f).length > 0);
 
   // One delivery rescues one case: the latest booked attempt of that shipment, if booked before delivery.
   const latest = new Map<string, CaseFacts>();
   for (const f of booked) {
+    if (f.laterBooking) continue;
     const cur = latest.get(f.shipmentId);
     if (!cur || f.attemptNo > cur.attemptNo) latest.set(f.shipmentId, f);
   }
   const rescuedIds = new Set(
     [...latest.values()].filter((f) => f.deliveredAt !== null && booking(f).some((v) => v.at <= f.deliveredAt!)).map((f) => f.caseId),
   );
-  const rescued = o.deliverySignalSeen ? rescuedIds.size : null;
+  // Without a delivered status on any booked shipment of THIS cohort there is nothing to measure.
+  const deliverySeen = booked.some((f) => f.deliveredAt !== null);
+  const rescued = deliverySeen ? rescuedIds.size : null;
   const due = booked.filter((f) => f.verified.some((v) => v.type === "reattempt" && v.date !== null && v.date < o.today));
-  const dueRescued = o.deliverySignalSeen ? due.filter((f) => rescuedIds.has(f.caseId)).length : null;
+  const dueRescued = deliverySeen ? due.filter((f) => rescuedIds.has(f.caseId)).length : null;
 
   const resolvedAt = (f: CaseFacts): number | null => {
-    if (f.needsReview || f.caseStatus === "escalated" || f.caseStatus === "needs_ops_review") return null;
+    const reviewOpen = f.lastReviewAt !== null && !f.verified.some((v) => v.at > f.lastReviewAt!);
+    if (reviewOpen || f.caseStatus === "escalated" || f.caseStatus === "needs_ops_review") return null;
     const times = [...f.verified.map((v) => v.at), ...(f.politeClosedAt === null ? [] : [f.politeClosedAt])];
     return times.length ? Math.min(...times) : null;
   };
@@ -88,7 +96,7 @@ export function computeMetrics(facts: readonly CaseFacts[], o: { today: string; 
 
   const ourRto = (f: CaseFacts) => f.verified.some((v) => v.type === "rto");
   const verifiedByUs = count(ourRto);
-  const reportedByTms = count((f) => !ourRto(f) && f.shipmentStatus === "RTO_CONFIRMED");
+  const reportedByTms = new Set(facts.filter((f) => !f.rtoByUs && !ourRto(f) && f.shipmentStatus === "RTO_CONFIRMED").map((f) => f.shipmentId)).size;
 
   const byTrigger: Record<string, number> = {};
   for (const f of facts) for (const t of new Set(f.escalationTriggers)) byTrigger[t] = (byTrigger[t] ?? 0) + 1;
@@ -106,7 +114,7 @@ export function computeMetrics(facts: readonly CaseFacts[], o: { today: string; 
     reattemptScheduled: booked.length,
     rescued:
       rescued === null
-        ? { value: null, status: "unavailable", note: "No TMS read has ever shown a delivered status, so rescues cannot be measured." }
+        ? { value: null, status: "unavailable", note: "No TMS read has shown any of these booked shipments as delivered, so rescues cannot be measured." }
         : { value: rescued, status: "partial_coverage", note: "Delivery is seen only when a shipment happens to be read again; this is a lower bound." },
     rescueRate: rescued === null || facts.length === 0 ? null : rescued / facts.length,
     reattemptSuccess: { rescued: dueRescued, due: due.length, rate: dueRescued === null || due.length === 0 ? null : dueRescued / due.length },

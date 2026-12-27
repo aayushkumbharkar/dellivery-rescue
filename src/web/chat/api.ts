@@ -19,6 +19,6 @@ async function call(token: string, path: string, body?: unknown): Promise<ChatRe
 }
 
 export const getConversation = (token: string) => call(token, "/conversation");
-export const sendMessage = (token: string, text: string) => call(token, "/messages", { text });
+export const sendMessage = (token: string, text: string, readback: number | null) => call(token, "/messages", readback === null ? { text } : { text, readback });
 export const sendAddress = (token: string, address: ChatAddressRequest) => call(token, "/address", address);
 export const sendStop = (token: string) => call(token, "/stop", {});

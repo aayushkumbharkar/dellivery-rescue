@@ -211,6 +211,10 @@ export class ActionExecutor {
     if (effectPresent(action.actionType, body, observed)) {
       return this.finish(action, "verified", { reconciled: true, evidence: this.evidence(action.actionType, body, observed, "fresh_read") });
     }
+    // An RTO that landed since is terminal (the TMS would accept the write). The read shows our effect is absent.
+    if (action.actionType !== "opt_out" && (observed.status === "RTO_CONFIRMED" || (await this.ledger.localState(action.tenantId, action.shipmentId, action.id)).verifiedRto)) {
+      return this.finish(action, "failed", { code: "RTO_TERMINAL" });
+    }
     if (action.attempts >= MAX_WRITE_ATTEMPTS) {
       return this.finish(action, "needs_human_review", { code: "WRITE_RETRIES_EXHAUSTED", reviewReason: "Retry budget exhausted during recovery" });
     }

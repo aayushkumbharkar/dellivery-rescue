@@ -66,13 +66,16 @@ export const SHIPMENT_RTO_SQL = `EXISTS (SELECT 1 FROM shipments s WHERE s.tenan
 export async function releaseTarget(db: D1Database, conv: ConversationRow): Promise<{ state: ConversationRow["state"]; code: string | null }> {
   const f = await db
     .prepare(
-      `SELECT c.takeover_prior_state AS prior, n.tms_status AS tms
+      `SELECT c.takeover_prior_state AS prior, n.tms_status AS tms,
+         EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = c.tenant_id AND a.shipment_id = c.shipment_id AND a.created_by = 'operator'
+           AND a.status = 'needs_human_review' AND a.created_at >= c.takeover_at) AS unresolved
        FROM conversations c JOIN ndr_cases n ON n.tenant_id = c.tenant_id AND n.id = c.case_id
        WHERE c.tenant_id = ? AND c.id = ?`,
     )
     .bind(conv.tenant_id, conv.id)
-    .first<{ prior: string | null; tms: string | null }>();
-  if (f?.prior === "needs_ops_review") return { state: "needs_ops_review", code: null };
+    .first<{ prior: string | null; tms: string | null; unresolved: number }>();
+  // The holder's own write has an unknown outcome: a person has to settle it, not the agent.
+  if (f?.prior === "needs_ops_review" || f?.unresolved) return { state: "needs_ops_review", code: null };
   // Unknown history is not handed to the agent.
   if (!f || f.prior === "escalated" || f.prior === null) return { state: "escalated", code: null };
   if (f.tms === "closed") return { state: "ineligible", code: "NDR_CLOSED" };

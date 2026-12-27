@@ -119,7 +119,7 @@ function Chat({ token }: { token: string }) {
     return ok;
   };
 
-  const say = async (text: string) => act(() => sendMessage(token, text), text);
+  const say = async (text: string) => act(() => sendMessage(token, text, view?.readback ?? null), text);
   const onSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const text = draft.trim();

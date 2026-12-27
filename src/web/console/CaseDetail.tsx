@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import { api, type CaseView, type Conversation, type Operator } from "./api";
 import { createRequestIds } from "./request-id";
 import { box, cell, errorText, Problem, row, when } from "./ui";
+
+/** Customer replies arrive without a click, as on the customer's own page. */
+const POLL_MS = 10_000;
 
 const field = (f: FormData, name: string) => String(f.get(name) ?? "").trim();
 
@@ -11,6 +14,9 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [once] = useState(createRequestIds);
+  const [link, setLink] = useState<{ url: string; expiresAt: number } | null>(null);
+  /** Bumped by every operator request; a poll that started before it is ignored. */
+  const sequence = useRef(0);
 
   const load = useCallback(async () => {
     setView(await api<CaseView>(`/cases/${caseId}`));
@@ -19,8 +25,21 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
     load().catch((e) => setError(errorText(e)));
   }, [load]);
 
+  // Only the masked view is polled: a refresh would silently hide details that were just revealed.
+  const masked = view?.customer.masked ?? false;
+  useEffect(() => {
+    if (!masked || busy) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      const seq = sequence.current;
+      api<CaseView>(`/cases/${caseId}`).then((v) => seq === sequence.current && setView(v), () => undefined); // the next poll retries
+    }, POLL_MS);
+    return () => window.clearInterval(timer);
+  }, [caseId, masked, busy]);
+
   /** Runs one operator request, then re-reads the case so the screen only shows what the API returns. */
   const run = async (work: () => Promise<string | null>) => {
+    sequence.current++;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -29,6 +48,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
       await load();
     } catch (e) {
       setError(errorText(e));
+      await load().catch(() => undefined); // a refused request may still have changed the case (an opt-out)
     } finally {
       setBusy(false);
     }
@@ -37,6 +57,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
   const reveal = (ev: FormEvent<HTMLFormElement>) => {
     ev.preventDefault();
     const reason = field(new FormData(ev.currentTarget), "reason");
+    sequence.current++;
     api<CaseView>(`/cases/${caseId}/reveal`, { reason })
       .then(setView)
       .catch((e) => setError(errorText(e)));
@@ -104,6 +125,37 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
           </form>
         )}
       </div>
+
+      {operator.role !== "ops_agent" && (
+        <div style={box}>
+          <h3>Customer chat link</h3>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              setLink(null);
+              void run(async () => {
+                const r = await api<{ path: string; expiresAt: number; started: boolean }>(`/cases/${caseId}/chat`, {});
+                setLink({ url: `${window.location.origin}${r.path}`, expiresAt: r.expiresAt });
+                return r.started ? "Chat started. Send the link to the customer yourself: no SMS or WhatsApp is sent." : "New link for the existing chat.";
+              });
+            }}
+          >
+            {latest ? "Create chat link" : "Start chat and create link"}
+          </button>
+          {link && (
+            <>
+              <div style={row}>
+                <input readOnly value={link.url} aria-label="Customer chat link" style={{ minWidth: "24rem" }} onFocus={(ev) => ev.currentTarget.select()} />
+                <button type="button" onClick={() => void navigator.clipboard.writeText(link.url).then(() => setNotice("Link copied."), () => setError("Could not copy; select the link instead."))}>
+                  Copy link
+                </button>
+              </div>
+              <p>Valid until {when(link.expiresAt)}. Anyone with this link can read the chat and answer as the customer: send it to the customer only.</p>
+            </>
+          )}
+        </div>
+      )}
 
       {view.conversations.map((c) => (
         <div key={c.id} style={box}>

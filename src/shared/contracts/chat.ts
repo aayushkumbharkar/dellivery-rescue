@@ -3,7 +3,7 @@
  * Every request carries the signed link token as `Authorization: Bearer <token>`.
  *
  *   GET  /api/chat/conversation                                  -> ChatView
- *   POST /api/chat/messages  {text}                              -> ChatView
+ *   POST /api/chat/messages  {text, readback?}                   -> ChatView
  *   POST /api/chat/address   {line1?, landmark?, pincode}        -> ChatView
  *   POST /api/chat/stop      {}                                  -> ChatView
  *
@@ -48,13 +48,15 @@ export const ChatViewSchema = z
     addressFields: z.array(z.enum(ADDRESS_FIELDS)),
     /** True when the form should be open without being asked for. */
     addressExpected: z.boolean(),
+    /** Names the readback on screen; a yes / no sent with an older one gets 409 TURN_SUPERSEDED. */
+    readback: z.number().int().nullable(),
     messages: z.array(ChatMessageSchema),
   })
   .strict();
 export type ChatView = z.infer<typeof ChatViewSchema>;
 export type ChatPhase = ChatView["phase"];
 
-export const ChatMessageRequestSchema = z.object({ text: z.string().trim().min(1) });
+export const ChatMessageRequestSchema = z.object({ text: z.string().trim().min(1), readback: z.number().int().optional() });
 
 // One line each: a form value is a single message to the engine.
 const field = z

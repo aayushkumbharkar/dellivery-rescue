@@ -215,6 +215,10 @@ export class ConversationEngine {
       return this.optOut(ctx, state, isStandaloneStop(text) ? "opt_out_command" : "opt_out_natural_language");
     }
 
+    // Address values the customer gave earlier; the pending readback may be the only place left that holds them.
+    const pendingAddress = state.pending?.actionType === "address_update" ? (state.pending.payload as { line1?: string; landmark?: string; pincode?: string }) : null;
+    const givenAddress = { line1: pendingAddress?.line1 ?? state.draftAddress.line1, landmark: pendingAddress?.landmark ?? state.draftAddress.landmark, pincode: pendingAddress?.pincode ?? state.draftAddress.pincode };
+
     // 2. Pending readback: bare yes / no.
     if (state.status === "awaiting_confirmation" && state.pending) {
       const c = confirmationOf(text);
@@ -234,6 +238,7 @@ export class ConversationEngine {
     const ex = extractSensitive(text, {
       awaitingField: state.awaitingField,
       knownValues: { name: k.name, phone: k.phone, line1: k.address.line1, landmark: k.address.landmark, city: k.address.city, pincode: k.address.pincode },
+      givenAddress,
     });
 
     if (ex.fieldCapture && readConcession(text) === "request") {

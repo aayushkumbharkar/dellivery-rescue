@@ -50,27 +50,45 @@ const addr = (a: AddressView) => `${a.line1}, ${a.landmark}, ${a.city} - ${a.pin
 
 export const T = {
   opener(lang: Language, brand: string, reason: ReasonCode): string {
-    const ask: L<string> = {
-      en: "Would you like another delivery attempt, an address correction, to pay online, or to return it?",
-      hinglish: "Kya aap dobara delivery, address correction, online payment ya return chahenge?",
-      hi: "क्या आप दोबारा डिलीवरी, पता सुधार, ऑनलाइन भुगतान या वापसी चाहेंगे?",
-      ta: "மீண்டும் டெலிவரி, முகவரி திருத்தம், ஆன்லைன் கட்டணம் அல்லது திருப்பி அனுப்புதல் - எது வேண்டும்?",
-    };
     const head: L<string> = {
       en: `Hi, this is ${brand} delivery support. We couldn't deliver your order.`,
       hinglish: `Namaste, ${brand} delivery support se. Aapka order deliver nahi ho paya.`,
       hi: `नमस्ते, ${brand} डिलीवरी सहायता से। आपका ऑर्डर डिलीवर नहीं हो पाया।`,
       ta: `வணக்கம், ${brand} டெலிவரி உதவி. உங்கள் ஆர்டரை டெலிவரி செய்ய முடியவில்லை.`,
     };
-    const reasonAsk: Partial<Record<ReasonCode, L<string>>> = {
+    const ask: Record<ReasonCode, L<string>> = {
       ADDRESS_ISSUE: {
         en: "The courier could not find the address. Please share the full address with a landmark and pincode.",
         hinglish: "Courier ko address nahi mila. Kripya landmark aur pincode ke saath poora address bhejiye.",
         hi: "कूरियर को पता नहीं मिला। कृपया लैंडमार्क और पिनकोड के साथ पूरा पता भेजिए।",
         ta: "கூரியருக்கு முகவரி கிடைக்கவில்லை. லேண்ட்மார்க் மற்றும் பின்கோடுடன் முழு முகவரியை அனுப்பவும்.",
       },
+      CUSTOMER_NOT_REACHABLE: {
+        en: "The courier could not reach you. Which day should we come again: morning, afternoon or evening? You can also correct the address, pay online or return it.",
+        hinglish: "Courier aapse sampark nahi kar paya. Dobara kis din aayein: subah, dopahar ya shaam? Aap address correction, online payment ya return bhi bata sakte hain.",
+        hi: "कूरियर आपसे संपर्क नहीं कर पाया। दोबारा किस दिन आएँ: सुबह, दोपहर या शाम? आप पता सुधार, ऑनलाइन भुगतान या वापसी भी बता सकते हैं।",
+        ta: "கூரியரால் உங்களைத் தொடர்பு கொள்ள முடியவில்லை. மீண்டும் எந்த நாளில் வரலாம்: காலை, மதியம் அல்லது மாலை? முகவரி திருத்தம், ஆன்லைன் கட்டணம் அல்லது திருப்பி அனுப்புதலையும் கேட்கலாம்.",
+      },
+      FUTURE_DELIVERY_REQUESTED: {
+        en: "The courier noted that you asked for a later day. Which day suits you: morning, afternoon or evening?",
+        hinglish: "Courier ke note ke mutabik aapne baad mein delivery maangi thi. Kaunsa din theek rahega: subah, dopahar ya shaam?",
+        hi: "कूरियर के नोट के अनुसार आपने बाद में डिलीवरी माँगी थी। कौन सा दिन ठीक रहेगा: सुबह, दोपहर या शाम?",
+        ta: "பின்னர் டெலிவரி செய்யுமாறு நீங்கள் கேட்டதாக கூரியர் குறித்துள்ளார். எந்த நாள் வசதி: காலை, மதியம் அல்லது மாலை?",
+      },
+      CUSTOMER_REFUSED: {
+        en: "The courier noted that it was refused at the door. If that was a mistake, or someone else refused it, tell us which day to come again. If you do not want it, we can return it.",
+        hinglish: "Courier ke note ke mutabik order lene se mana kiya gaya. Agar yeh galti se hua, ya kisi aur ne mana kiya, to bataiye dobara kis din aayein. Agar order nahi chahiye, to hum ise return kar sakte hain.",
+        hi: "कूरियर के नोट के अनुसार ऑर्डर लेने से मना किया गया। अगर यह गलती से हुआ, या किसी और ने मना किया, तो बताइए दोबारा किस दिन आएँ। अगर ऑर्डर नहीं चाहिए, तो हम इसे वापस भेज सकते हैं।",
+        ta: "ஆர்டரை வாங்க மறுக்கப்பட்டதாக கூரியர் குறித்துள்ளார். அது தவறுதலாக நடந்திருந்தால், அல்லது வேறு யாராவது மறுத்திருந்தால், மீண்டும் எந்த நாளில் வரலாம் என்று சொல்லுங்கள். ஆர்டர் வேண்டாம் என்றால், திருப்பி அனுப்பலாம்.",
+      },
+      COD_NOT_READY: {
+        en: "The cash payment was not ready. You can pay online, or tell us which day to come again for cash: morning, afternoon or evening.",
+        hinglish: "Cash payment taiyaar nahi tha. Kya aap online payment karenge, ya bataiye cash ke saath dobara kis din aayein: subah, dopahar ya shaam?",
+        hi: "नकद भुगतान तैयार नहीं था। क्या आप ऑनलाइन भुगतान करेंगे, या बताइए नकद के लिए दोबारा किस दिन आएँ: सुबह, दोपहर या शाम?",
+        ta: "பணம் தயாராக இல்லை. ஆன்லைனில் செலுத்துகிறீர்களா, அல்லது பணத்துடன் மீண்டும் எந்த நாளில் வரலாம்: காலை, மதியம் அல்லது மாலை?",
+      },
     };
-    return `${head[lang]} ${(reasonAsk[reason] ?? ask)[lang]}`;
+    return `${head[lang]} ${ask[reason][lang]}`;
   },
 
   readbackReattempt(lang: Language, date: string, slot: Slot): string {
@@ -294,3 +312,8 @@ export const T = {
     return T.handoff(lang);
   },
 };
+
+/** The fixed text before the address in each language's readback. */
+const ADDRESS_READBACK_HEADS = (["en", "hinglish", "hi", "ta"] as const).map((l) => T.readbackAddress(l, { line1: "\u0000", landmark: "", city: "", pincode: "" }).split("\u0000")[0]!);
+/** Does this outbound message repeat an address back? (The masked console view withholds it.) */
+export const isAddressReadback = (text: string): boolean => ADDRESS_READBACK_HEADS.some((h) => text.startsWith(h));

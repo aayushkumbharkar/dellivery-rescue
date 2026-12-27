@@ -43,7 +43,7 @@ const OPTED_SQL = `(s.opted_out = 1 OR EXISTS (SELECT 1 FROM customer_opt_outs o
     (o.scope = 'shipment' AND o.shipment_id = s.id)
     OR (o.scope = 'contact' AND o.brand_id = s.brand_id AND (o.contact_hmac = v.contact_hmac
         OR o.contact_hmac IN (SELECT ci.identifier_hmac FROM customer_identifiers ci WHERE ci.tenant_id = s.tenant_id AND ci.customer_id = s.customer_id))))))`;
-const ESCALATED_SQL = `(c.status IN ('escalated', 'needs_ops_review') OR c.eligibility = 'needs_ops_review' OR COALESCE(v.state, '') IN ('escalated', 'needs_ops_review'))`;
+const ESCALATED_SQL = `(c.status NOT IN ('resolved', 'closed') AND (c.status IN ('escalated', 'needs_ops_review') OR c.eligibility = 'needs_ops_review' OR COALESCE(v.state, '') IN ('escalated', 'needs_ops_review')))`;
 const LANGUAGE_SQL = `COALESCE(v.language, cu.preferred_language)`;
 const CASE_FROM = `FROM ndr_cases c
   JOIN shipments s ON s.tenant_id = c.tenant_id AND s.id = c.shipment_id
@@ -197,12 +197,12 @@ export async function metricFacts(
   dataKeyB64: string,
   tenantId: string,
   f: CaseFilters,
-): Promise<{ facts: CaseFacts[]; deliverySignalSeen: boolean; costMicroUsd: number | null }> {
+): Promise<{ facts: CaseFacts[]; costMicroUsd: number | null }> {
   const w = where(tenantId, f);
   const cohort = `SELECT c.id ${CASE_FROM} WHERE ${w.sql}`;
   const outboundAt = `(SELECT MIN(m.created_at) FROM conversations x JOIN messages m ON m.tenant_id = x.tenant_id AND m.conversation_id = x.id
       WHERE x.tenant_id = c.tenant_id AND x.case_id = c.id AND m.direction = 'outbound')`;
-  const [cases, actions, events, signal, cost] = await db.batch<Record<string, unknown>>([
+  const [cases, actions, events, cost] = await db.batch<Record<string, unknown>>([
     db
       .prepare(
         `SELECT c.id, c.shipment_id, c.created_at, c.attempt_no, c.attempted_at, c.status, s.status AS shipment_status, s.last_read_at, ${OPTED_SQL} AS suppressed,
@@ -212,22 +212,19 @@ export async function metricFacts(
            (SELECT MIN(t.at) FROM shipment_timeline t WHERE t.tenant_id = c.tenant_id AND t.shipment_id = s.id AND t.case_id = c.id
              AND t.event_type = 'conversation_closed' AND json_extract(t.detail_json, '$.state') = 'closed_polite') AS polite_at,
            (SELECT MIN(t.at) FROM shipment_timeline t WHERE t.tenant_id = c.tenant_id AND t.shipment_id = s.id
-             AND t.event_type = 'delivery_outcome' AND upper(json_extract(t.detail_json, '$.status')) = 'DELIVERED') AS delivered_event_at
+             AND t.event_type = 'delivery_outcome' AND upper(json_extract(t.detail_json, '$.status')) = 'DELIVERED') AS delivered_event_at,
+           EXISTS (SELECT 1 FROM shipment_actions a JOIN ndr_cases k ON k.tenant_id = a.tenant_id AND k.id = a.case_id
+             WHERE a.tenant_id = c.tenant_id AND a.shipment_id = s.id AND a.status = 'verified' AND a.action_type IN ('reattempt', 'address_update') AND k.attempt_no > c.attempt_no) AS later_booking,
+           EXISTS (SELECT 1 FROM shipment_actions a WHERE a.tenant_id = c.tenant_id AND a.shipment_id = s.id AND a.status = 'verified' AND a.action_type = 'rto') AS rto_by_us
          ${CASE_FROM} WHERE ${w.sql}`,
       )
       .bind(...w.binds),
     db
-      .prepare(`SELECT id, case_id, action_type, status, verified_at, payload_ct FROM shipment_actions WHERE tenant_id = ? AND case_id IN (${cohort}) AND status IN ('verified', 'needs_human_review')`)
+      .prepare(`SELECT id, case_id, action_type, status, verified_at, updated_at, payload_ct FROM shipment_actions WHERE tenant_id = ? AND case_id IN (${cohort}) AND status IN ('verified', 'needs_human_review')`)
       .bind(tenantId, ...w.binds),
     db
       .prepare(`SELECT case_id, event_type, json_extract(detail_json, '$.code') AS code FROM shipment_timeline WHERE tenant_id = ? AND case_id IN (${cohort}) AND event_type IN ('escalated_to_ops', 'action_needs_human_review')`)
       .bind(tenantId, ...w.binds),
-    db
-      .prepare(
-        `SELECT EXISTS (SELECT 1 FROM shipments WHERE tenant_id = ?1 AND upper(status) = 'DELIVERED')
-           OR EXISTS (SELECT 1 FROM shipment_timeline WHERE tenant_id = ?1 AND event_type = 'delivery_outcome') AS seen`,
-      )
-      .bind(tenantId),
     db
       .prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(cost_micro_usd), 0) AS total FROM cost_events WHERE tenant_id = ? AND conversation_id IN (SELECT id FROM conversations WHERE tenant_id = ? AND case_id IN (${cohort}))`)
       .bind(tenantId, tenantId, ...w.binds),
@@ -248,7 +245,9 @@ export async function metricFacts(
       hasInbound: !!r.has_inbound,
       politeClosedAt: r.polite_at as number | null,
       verified: [],
-      needsReview: false,
+      laterBooking: !!r.later_booking,
+      lastReviewAt: null,
+      rtoByUs: !!r.rto_by_us,
       shipmentStatus: String(r.shipment_status),
       deliveredAt: (r.delivered_event_at as number | null) ?? delivered,
       suppressed: !!r.suppressed,
@@ -259,7 +258,7 @@ export async function metricFacts(
     const fact = facts.get(String(a.case_id));
     if (!fact) continue;
     if (a.status === "needs_human_review") {
-      fact.needsReview = true;
+      fact.lastReviewAt = Math.max(fact.lastReviewAt ?? 0, Number(a.updated_at));
       continue;
     }
     let date: string | null = null;
@@ -273,5 +272,5 @@ export async function metricFacts(
     facts.get(String(e.case_id))?.escalationTriggers.push(e.event_type === "action_needs_human_review" ? "NEEDS_HUMAN_REVIEW" : String(e.code ?? "UNSPECIFIED"));
   }
   const n = Number(cost!.results[0]?.n ?? 0);
-  return { facts: [...facts.values()], deliverySignalSeen: !!signal!.results[0]?.seen, costMicroUsd: n === 0 ? null : Number(cost!.results[0]!.total) };
+  return { facts: [...facts.values()], costMicroUsd: n === 0 ? null : Number(cost!.results[0]!.total) };
 }
