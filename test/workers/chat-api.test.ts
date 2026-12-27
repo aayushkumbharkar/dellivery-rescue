@@ -19,7 +19,7 @@ type Body = ChatView & { error?: { code: string; message: string } };
 
 async function chat(reason = "CUSTOMER_NOT_REACHABLE", language: "en" | "hi" | "ta" = "en") {
   const r = rig();
-  const n = r.api.addNdr(r.ndr({ reason_code: reason, customer: { name: "Synthetic Person", phone: `+9198${String(nextCounter()).slice(-8)}`, preferred_language: language } }));
+  const n = r.api.addNdr(r.ndr({ reason_code: reason, customer: { name: "Synthetic Person", phone: `+9198${String(nextCounter()).slice(-8).padStart(8, "0")}`, preferred_language: language } }));
   const id = (await r.start(n.awb)).body.conversation_id;
   const token = await createChatLink(r.e.CHAT_LINK_SECRET!, { tenantId: r.tenant, conversationId: id }, r.clock.now() + 60_000_000);
   const call = async (path: string, body?: unknown, t: string | null = token) => {
