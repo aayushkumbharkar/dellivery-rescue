@@ -26,7 +26,8 @@
     "bindings": [
       { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
       { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" },
-      { "name": "DEMO_TMS", "class_name": "DemoTms" }
+      { "name": "DEMO_TMS", "class_name": "DemoTms" },
+      { "name": "GUEST_LIMITER", "class_name": "GuestLimiter" }
     ]
   },
   // Stage 4: Workers AI for LLM_PROVIDER=cloudflare-workers-ai (local dev and evaluation only;
@@ -35,7 +36,9 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] },
     // Simulated TMS of the public demo tenant.
-    { "tag": "v2", "new_sqlite_classes": ["DemoTms"] }
+    { "tag": "v2", "new_sqlite_classes": ["DemoTms"] },
+    // Rate limits of the demo console's guests.
+    { "tag": "v3", "new_sqlite_classes": ["GuestLimiter"] }
   ],
   // Stage 2: every 5 min — stale-action recovery + bounded NDR polling (resumable from D1).
   "triggers": { "crons": ["*/5 * * * *"] },

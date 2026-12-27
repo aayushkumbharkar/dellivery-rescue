@@ -5,7 +5,7 @@
  * scripts/provision-operator.mjs. Fake committed keys only; own port and temporary D1 state.
  */
 import { expect, test, type Page } from "@playwright/test";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,6 +15,7 @@ import { addDays, istDate, istWeekday, systemClock } from "../../src/domain/time
 import { hmacSha256Hex } from "../../src/domain/privacy/crypto";
 import { FakeTmsApi } from "../support/fake-tms-api";
 import { syntheticNdr } from "../support/fake-tms-http";
+import { runWrangler, startWrangler, stopWrangler } from "../support/wrangler-process";
 
 const PORT = 8790;
 // The session cookie is Secure: browsers accept it over http only on localhost.
@@ -65,8 +66,8 @@ test.beforeAll(async () => {
   const envFile = path.join(dir, "ops-e2e.env");
   writeFileSync(envFile, `${smoke.split("\n").filter((l) => !(l.split("=")[0]! in overrides)).join("\n")}\n${Object.entries(overrides).map(([k, v]) => `${k}=${v}`).join("\n")}\n`);
   const state = path.join(dir, "state");
-  execFileSync("npx", ["wrangler", "d1", "migrations", "apply", "DB", "--local", "--persist-to", state], { stdio: "ignore", env: { ...process.env, CI: "1" } });
-  worker = spawn("npx", ["wrangler", "dev", "--env-file", envFile, "--port", String(PORT), "--ip", "127.0.0.1", "--inspector-port", "9332", "--persist-to", state], { stdio: "ignore", detached: true });
+  runWrangler(["d1", "migrations", "apply", "DB", "--local", "--persist-to", state]);
+  worker = startWrangler(["dev", "--env-file", envFile, "--port", String(PORT), "--ip", "127.0.0.1", "--inspector-port", "9332", "--persist-to", state]);
   await expect.poll(() => fetch(`http://127.0.0.1:${PORT}/api/health`).then((r) => r.status, () => 0), { timeout: 120_000 }).toBe(200);
   expect((await fetch(`http://127.0.0.1:${PORT}/cdn-cgi/local/scheduled`)).status).toBe(200); // creates the tenant
   webhook = `http://127.0.0.1:${PORT}/api/webhooks/tms/${TENANT}/${await hmacSha256Hex(value("WEBHOOK_SECRET"), `tms_webhook:v1|${TENANT}`)}`;
@@ -80,10 +81,10 @@ test.beforeAll(async () => {
 });
 
 test.afterAll(async () => {
-  if (worker?.pid) process.kill(-worker.pid, "SIGTERM");
+  stopWrangler(worker);
   tms?.closeAllConnections();
   tms?.close();
-  if (dir) rmSync(dir, { recursive: true, force: true });
+  if (dir) rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 });
 
 const PHONE = "+919812345670";

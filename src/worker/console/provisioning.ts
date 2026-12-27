@@ -11,6 +11,8 @@ export interface NewOperator {
   displayName: string;
   role: OperatorRole;
   now: number;
+  /** Set by the server for demo guests only (guest-rules.ts). */
+  userId?: string;
 }
 
 export interface SqlStatement {
@@ -27,7 +29,7 @@ const base64url = (bytes: Uint8Array): string => btoa(String.fromCharCode(...byt
 
 /** A new user id, a new access key (returned once, stored only hashed) and the two INSERTs. */
 export async function operatorRecords(hmac: HmacHex, identityHmacKeyB64: string, o: NewOperator): Promise<{ userId: string; accessKey: string; statements: SqlStatement[] }> {
-  const userId = `usr_${crypto.randomUUID().replaceAll("-", "")}`;
+  const userId = o.userId ?? `usr_${crypto.randomUUID().replaceAll("-", "")}`;
   const accessKey = `drk_${base64url(crypto.getRandomValues(new Uint8Array(32)))}`;
   return {
     userId,

@@ -1,6 +1,6 @@
 /** Ops console (Stage 6). Self-contained: the app shell only has to render <ConsoleApp />. */
 import { useEffect, useState, type FormEvent } from "react";
-import { api, ApiError, type Operator } from "./api";
+import { api, ApiError, DEMO_NOTICE, enterDemo, type Operator } from "./api";
 import { CaseDetail } from "./CaseDetail";
 import { MetricsPanel } from "./MetricsPanel";
 import { Queue } from "./Queue";
@@ -12,6 +12,7 @@ export function ConsoleApp() {
   const [tab, setTab] = useState<"queue" | "metrics">("queue");
   const [caseId, setCaseId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [entering, setEntering] = useState(false);
 
   useEffect(() => {
     api<{ operator: Operator }>("/me")
@@ -32,6 +33,16 @@ export function ConsoleApp() {
       })
       .catch((e) => setError(errorText(e)));
   };
+  const openDemo = () => {
+    setEntering(true);
+    enterDemo()
+      .then((o) => {
+        setOperator(o);
+        setError(null);
+      })
+      .catch((e) => setError(errorText(e)))
+      .finally(() => setEntering(false));
+  };
   const logout = () => {
     void api("/logout", {}).finally(() => {
       setOperator(null);
@@ -48,8 +59,17 @@ export function ConsoleApp() {
       <Problem text={error} />
       {operator === undefined && <p>Loading…</p>}
       {operator === null && (
+        <div className="ops-login">
+          <h2>Try the demo</h2>
+          <p>{DEMO_NOTICE}</p>
+          <button type="button" className="ops-primary" onClick={openDemo} disabled={entering}>
+            {entering ? "Opening…" : "Open demo console"}
+          </button>
+        </div>
+      )}
+      {operator === null && (
         <form onSubmit={login} className="ops-login">
-          <h2>Sign in</h2>
+          <h2>Operator sign in</h2>
           <p>Enter the operator access key you were given. It starts with “drk_”.</p>
           <label>
             Access key <input type="password" name="accessKey" required autoComplete="current-password" />
@@ -67,7 +87,7 @@ export function ConsoleApp() {
               Metrics
             </button>
             <span>
-              {operator.displayName} ({operator.role})
+              {operator.displayName} ({operator.role}){operator.guest ? ", session ends 2 hours after it started" : ""}
             </span>
             <button type="button" onClick={logout}>
               Sign out
@@ -75,7 +95,7 @@ export function ConsoleApp() {
           </nav>
           {operator.demo && (
             <p className="ops-demo">
-              <strong>Demo with simulated data.</strong> “Verified” means checked on the simulated TMS. No real TMS or customer is involved.
+              <strong>{DEMO_NOTICE}</strong> “Verified” means checked on the simulated TMS. No real TMS or customer is involved.
             </p>
           )}
           {caseId ? <CaseDetail caseId={caseId} operator={operator} onBack={() => setCaseId(null)} /> : tab === "queue" ? <Queue onOpen={setCaseId} /> : <MetricsPanel />}

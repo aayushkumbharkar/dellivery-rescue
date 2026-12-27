@@ -16,6 +16,10 @@ export const TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
 
 /** The public demo's own tenant. It can never be configured as the production or evaluator tenant. */
 export const DEMO_TENANT_ID = "dellivery-demo";
+/** Not a secret: it opens nothing but the simulated TMS (demo/demo-tms.ts), and only the demo tenant may hold it. */
+export const DEMO_TMS_KEY = "demo_simulated_tms";
+/** The demo tenant uses the simulator's key and no other; no other tenant uses it. */
+export const keyFitsTenant = (tenantId: string, apiKey: string): boolean => (tenantId === DEMO_TENANT_ID) === (apiKey === DEMO_TMS_KEY);
 
 export interface TenantEnv {
   EVAL_API_ENABLED?: string;

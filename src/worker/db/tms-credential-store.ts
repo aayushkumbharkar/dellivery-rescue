@@ -14,6 +14,7 @@
  *    key material or plaintext.
  */
 import { b64ToBytes, decryptField, encryptField, tmsKeyFingerprint } from "../../domain/privacy/crypto";
+import { keyFitsTenant } from "../config/tenants";
 
 export class MissingSecretError extends Error {
   override readonly name = "MissingSecretError";
@@ -29,11 +30,11 @@ export class KeyVersionUnavailableError extends Error {
   }
 }
 
-/** R4: a key fingerprint belongs to exactly one tenant; it is never moved or shared silently. */
+/** R4: a key belongs to exactly one tenant, never moved or shared silently. The demo tenant takes only the simulator's key. */
 export class CredentialTenantConflictError extends Error {
   override readonly name = "CredentialTenantConflictError";
   constructor() {
-    super("TMS key is already registered to another tenant");
+    super("TMS key belongs to another tenant");
   }
 }
 
@@ -112,7 +113,7 @@ export class TmsCredentialStore {
    * only; the fingerprint is internal and never leaves the server.
    *  - activate: make this the tenant's active key (the configured key after a rotation).
    *  - expiresAt: a TTL (evaluator keys); re-registering extends, never shortens it.
-   * A key already registered to ANOTHER tenant throws CredentialTenantConflictError.
+   * A key of ANOTHER tenant (or a real key for the demo tenant) throws CredentialTenantConflictError.
    */
   async put(
     tenantId: string,
@@ -121,6 +122,7 @@ export class TmsCredentialStore {
     opts: { activate?: boolean; expiresAt?: number | null } = {},
   ): Promise<{ id: string; fingerprint: string; created: boolean }> {
     if (!apiKey) throw new Error("empty TMS API key");
+    if (!keyFitsTenant(tenantId, apiKey)) throw new CredentialTenantConflictError();
     const fp = await this.fingerprint(apiKey);
     const existing = await this.db.prepare("SELECT id, tenant_id FROM tms_credentials WHERE key_fingerprint = ?").bind(fp).first<{ id: string; tenant_id: string }>();
     if (existing) {
@@ -166,7 +168,7 @@ export class TmsCredentialStore {
       )
       .bind(tenantId, now)
       .first<CredRow>();
-    return row ? this.decrypt(row) : null;
+    return row ? this.usableKey(row) : null;
   }
 
   /**
@@ -181,7 +183,13 @@ export class TmsCredentialStore {
       )
       .bind(tenantId, credentialId, now)
       .first<CredRow>();
-    return row ? this.decrypt(row) : null;
+    return row ? this.usableKey(row) : null;
+  }
+
+  /** Checked again on reading: a real key in the demo tenant's rows is never used, however it got there. */
+  private async usableKey(row: CredRow): Promise<string | null> {
+    const key = await this.decrypt(row);
+    return keyFitsTenant(row.tenant_id, key) ? key : null;
   }
 
   private async decrypt(row: CredRow): Promise<string> {

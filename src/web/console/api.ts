@@ -5,6 +5,8 @@ export interface Operator {
   role: "ops_agent" | "ops_lead" | "admin";
   /** The public demo: every shipment and TMS answer is simulated. */
   demo?: boolean;
+  /** A temporary demo visitor, signed in without a key. */
+  guest?: boolean;
 }
 export interface CaseRow {
   id: string;
@@ -71,6 +73,12 @@ export class ApiError extends Error {
     super(message);
   }
 }
+
+export const DEMO_NOTICE =
+  "Demo environment: other visitors may see and change the same synthetic cases and conversations. Do not enter real customer details.";
+
+/** Starts (or keeps) a demo session. The browser receives only the HttpOnly cookie. */
+export const enterDemo = () => api<{ operator: Operator }>("/guest", {}).then((r) => r.operator);
 
 export async function api<T>(path: string, body?: unknown): Promise<T> {
   const res = await fetch(`/api/console${path}`, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

@@ -1,5 +1,6 @@
 /** Public home page: what the product does, a live synthetic chat, and the way into the Ops console. */
 import { useEffect, useState, type FormEvent } from "react";
+import { DEMO_NOTICE, enterDemo } from "../console/api";
 import "./landing.css";
 
 const REASONS: [code: string, label: string][] = [
@@ -29,6 +30,20 @@ export function LandingPage() {
   const [language, setLanguage] = useState("en");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [entering, setEntering] = useState(false);
+  const [consoleError, setConsoleError] = useState<string | null>(null);
+
+  const openConsole = () => {
+    setEntering(true);
+    setConsoleError(null);
+    enterDemo()
+      .then(() => window.location.assign("/console"))
+      .catch((e: unknown) => {
+        setConsoleError(e instanceof Error ? e.message : "The demo console could not be opened. Try again.");
+        setEntering(false);
+      });
+  };
 
   const start = async (ev: FormEvent) => {
     ev.preventDefault();
@@ -66,11 +81,12 @@ export function LandingPage() {
               switch to online payment. Nothing changes until they say yes.
             </p>
             <p>
-              <a className="lp-button lp-button-dark" href="/console">
-                Open the Ops console
-              </a>
+              <button type="button" className="lp-button lp-button-dark" onClick={openConsole} disabled={entering}>
+                {entering ? "Opening…" : "Open demo console"}
+              </button>
             </p>
-            <p className="lp-quiet">Sign in with the demo access key supplied with the submission.</p>
+            {consoleError && <p role="alert">{consoleError}</p>}
+            <p className="lp-quiet">No sign-in needed. {DEMO_NOTICE}</p>
           </div>
 
           <form className="lp-slip" id="chat" onSubmit={start} aria-labelledby="slip-title">

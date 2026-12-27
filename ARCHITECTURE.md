@@ -53,6 +53,8 @@ The model sees sanitized, tokenized text and returns a typed proposal. It cannot
 
 - Customer fields, messages and TMS keys are encrypted (AES-GCM); contacts are matched by HMAC.
 - Chat links are signed and expire. Operators use hashed access keys and signed sessions; the tenant comes from the session.
+- Demo guests sign in without a key as a temporary `ops_agent` of the demo tenant, for two hours. Tenant, role, age and `DEMO_ENABLED` are checked on every request. A Durable Object limits guest sessions and changes.
+- The credential store refuses a real TMS key for the demo tenant, on writing and on reading.
 - An opt-out is stored before any external action and checked before every write.
 - Logs carry ids and codes, not messages or personal data.
 

@@ -17,6 +17,7 @@ import { evalRoutes } from "./routes/eval";
 import { webhookRoutes } from "./routes/webhooks";
 
 export { ConversationActor } from "./durable/conversation-actor";
+export { GuestLimiter } from "./durable/guest-limiter";
 export { TmsKeyGate } from "./durable/tms-key-gate";
 export { DemoTms } from "./demo/demo-tms";
 

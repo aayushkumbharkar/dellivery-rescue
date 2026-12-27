@@ -8,7 +8,9 @@
  *    (session_epoch) are refused.
  */
 import { hmacSha256Hex } from "../../domain/privacy/crypto";
+import type { AppEnv } from "../env";
 import { accessKeyMessage, operatorRecords, type NewOperator, type OperatorRole } from "./provisioning";
+import { guestMayAct, isGuestId } from "./guest-rules";
 import { ACCESS_KEY_RE, type SessionClaims } from "./session";
 
 export * from "./session";
@@ -37,11 +39,12 @@ interface UserRow {
   tenant_id: string;
   role: OperatorRole;
   display_name: string;
+  created_at: number;
   session_epoch: number;
   kind: "production" | "evaluator";
 }
 
-const USER_SQL = `SELECT u.id, u.tenant_id, u.role, u.display_name, c.session_epoch, t.kind
+const USER_SQL = `SELECT u.id, u.tenant_id, u.role, u.display_name, u.created_at, c.session_epoch, t.kind
   FROM operator_credentials c JOIN users u ON u.tenant_id = c.tenant_id AND u.id = c.user_id JOIN tenants t ON t.id = u.tenant_id
   WHERE u.disabled_at IS NULL`;
 
@@ -50,12 +53,15 @@ const toOperator = (r: UserRow): Operator => ({ id: r.id, tenantId: r.tenant_id,
 export async function operatorByAccessKey(db: D1Database, identityHmacKeyB64: string, accessKey: string): Promise<{ operator: Operator; epoch: number } | null> {
   if (!ACCESS_KEY_RE.test(accessKey)) return null;
   const r = await db.prepare(`${USER_SQL} AND c.access_key_hash = ?`).bind(await accessKeyHash(identityHmacKeyB64, accessKey)).first<UserRow>();
-  return r ? { operator: toOperator(r), epoch: r.session_epoch } : null;
+  // A guest never signs in with a key.
+  return r && !isGuestId(r.id) ? { operator: toOperator(r), epoch: r.session_epoch } : null;
 }
 
-export async function operatorForSession(db: D1Database, s: SessionClaims): Promise<Operator | null> {
-  const r = await db.prepare(`${USER_SQL} AND u.tenant_id = ? AND u.id = ?`).bind(s.tenantId, s.userId).first<UserRow>();
-  return r && r.session_epoch === s.epoch ? toOperator(r) : null;
+export async function operatorForSession(env: Pick<AppEnv, "DB" | "DEMO_ENABLED">, s: SessionClaims, now: number): Promise<Operator | null> {
+  const r = await env.DB.prepare(`${USER_SQL} AND u.tenant_id = ? AND u.id = ?`).bind(s.tenantId, s.userId).first<UserRow>();
+  if (!r || r.session_epoch !== s.epoch) return null;
+  if (isGuestId(r.id) && !guestMayAct(env, { tenantId: r.tenant_id, role: r.role, createdAt: r.created_at }, now)) return null;
+  return toOperator(r);
 }
 
 export async function revokeSessions(db: D1Database, op: Operator): Promise<void> {

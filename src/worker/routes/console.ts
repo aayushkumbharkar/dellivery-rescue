@@ -1,5 +1,5 @@
 /**
- * Ops console API, /api/console/* (M5). Every route except login needs a valid operator session,
+ * Ops console API, /api/console/* (M5). Every route except login and guest needs a valid operator session,
  * and the tenant always comes from that session, never from the request. Errors use
  * {error:{code,message}} with codes only; request bodies and message text are never logged.
  */
@@ -27,6 +27,8 @@ import {
 } from "../console/auth";
 import { maskMessage, maskName, maskPhone, maskPincode } from "../console/masking";
 import { computeMetrics } from "../console/metrics";
+import { createGuest, limitGuestActions, limitGuestSessions, releaseIfGuestGone, type LimitResult } from "../console/guest";
+import { demoEnabled, GUEST_TTL_MS, isGuestId } from "../console/guest-rules";
 import { chatLinkPath, createChatLink, DEFAULT_CHAT_LINK_TTL_MS } from "../chat/link";
 import { operatorAction, OperatorActionSchema } from "../console/operator-actions";
 import { operatorSend } from "../console/operator-send";
@@ -73,10 +75,12 @@ const MESSAGES: Record<string, string> = {
   TMS_UNAVAILABLE: "The TMS did not answer; nothing was sent. Try again",
   TMS_RATE_LIMITED: "The TMS request limit is reached; try again shortly",
   PROVIDER_UNAVAILABLE: "The language service is not configured; no chat was started",
+  DEMO_OFF: "The demo console is switched off",
+  RATE_LIMITED: "Too many requests from demo guests. Wait a moment and try again",
   OPT_OUT_NOT_RECORDED: "The opt-out could not be stored, so nothing was changed; try again now",
 };
 
-const fail = (c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 415 | 422 | 503, code: string, message?: string) =>
+const fail = (c: Ctx, status: 400 | 401 | 403 | 404 | 409 | 415 | 422 | 429 | 503, code: string, message?: string) =>
   c.json({ error: { code, message: message ?? MESSAGES[code] ?? "Error" } }, status);
 
 async function body<T extends z.ZodType>(c: Ctx, schema: T): Promise<z.infer<T> | Response> {
@@ -126,6 +130,19 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
   const depsFor = (): ServiceDeps => ({ clock: systemClock, ...overrides });
   const log = () => createLogger(overrides.logSink, { base: { component: "console" } });
 
+  const sessionOperator = async (c: Ctx): Promise<Operator | null> => {
+    const now = depsFor().clock.now();
+    const token = getCookie(c, SESSION_COOKIE);
+    const claims = token ? await verifySession(c.env.OPERATOR_SESSION_SECRET!, token, now) : null;
+    return claims ? operatorForSession(c.env, claims, now) : null;
+  };
+  const limited = (c: Ctx, r: LimitResult): Response | null => {
+    if (r === null) return null;
+    if (r === "unavailable") return fail(c, 503, "CONFIG_INVALID");
+    c.header("Retry-After", String(r));
+    return fail(c, 429, "RATE_LIMITED");
+  };
+
   r.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     if (!isSessionSecret(c.env.OPERATOR_SESSION_SECRET) || !c.env.DATA_ENCRYPTION_KEY || !c.env.IDENTITY_HMAC_KEY) return fail(c, 503, "CONFIG_INVALID");
@@ -135,16 +152,18 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
       if (site && site !== "same-origin" && site !== "none") return fail(c, 403, "FORBIDDEN");
       if (!c.req.header("content-type")?.startsWith("application/json")) return fail(c, 415, "UNSUPPORTED_MEDIA_TYPE");
     }
-    if (c.req.path.endsWith("/api/console/login") && c.req.method === "POST") return next();
-    const token = getCookie(c, SESSION_COOKIE);
-    const claims = token ? await verifySession(c.env.OPERATOR_SESSION_SECRET, token, depsFor().clock.now()) : null;
-    const operator = claims ? await operatorForSession(c.env.DB, claims) : null;
+    if (c.req.method === "POST" && (c.req.path.endsWith("/api/console/login") || c.req.path.endsWith("/api/console/guest"))) return next();
+    const operator = await sessionOperator(c);
     if (!operator) return fail(c, 401, "UNAUTHENTICATED");
+    if (isGuestId(operator.id) && c.req.method !== "GET" && !c.req.path.endsWith("/api/console/logout")) {
+      const refused = limited(c, await limitGuestActions(c.env, operator.id, depsFor().clock.now()));
+      if (refused) return refused;
+    }
     c.set("operator", operator);
     await next();
   });
 
-  const publicOperator = (o: Operator) => ({ id: o.id, displayName: o.displayName, role: o.role, ...(o.tenantId === DEMO_TENANT_ID ? { demo: true } : {}) });
+  const publicOperator = (o: Operator) => ({ id: o.id, displayName: o.displayName, role: o.role, ...(o.tenantId === DEMO_TENANT_ID ? { demo: true } : {}), ...(isGuestId(o.id) ? { guest: true } : {}) });
   const cookie = { httpOnly: true, secure: true, sameSite: "Strict" as const, path: "/api/console" };
 
   r.post("/login", async (c) => {
@@ -157,6 +176,21 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     setCookie(c, SESSION_COOKIE, token, { ...cookie, maxAge: SESSION_TTL_MS / 1000 });
     log().info("console_login", { operator_id: hit.operator.id });
     return c.json({ operator: publicOperator(hit.operator) });
+  });
+
+  /** Demo guest. The request chooses nothing: tenant, role and identity are fixed by the server and its body is not read. */
+  r.post("/guest", async (c) => {
+    if (!demoEnabled(c.env)) return fail(c, 404, "DEMO_OFF");
+    const current = await sessionOperator(c);
+    if (current) return c.json({ operator: publicOperator(current) }); // never replaces a real operator's session
+    const now = depsFor().clock.now();
+    const refused = limited(c, await limitGuestSessions(c.env, c.req.header("cf-connecting-ip"), now));
+    if (refused) return refused;
+    const guest = await createGuest(c.env, now);
+    const token = await signSession(c.env.OPERATOR_SESSION_SECRET!, { userId: guest.id, tenantId: guest.tenantId, epoch: 0, expiresAt: now + GUEST_TTL_MS });
+    setCookie(c, SESSION_COOKIE, token, { ...cookie, maxAge: GUEST_TTL_MS / 1000 });
+    log().info("console_guest_started", { operator_id: guest.id });
+    return c.json({ operator: publicOperator(guest) });
   });
 
   r.post("/logout", async (c) => {
@@ -208,7 +242,12 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const op = c.get("operator");
     const id = c.req.param("id");
     const repo = new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!);
-    const blocked = await takeoverBlocker(c.env.DB, await repo.get(op.tenantId, id), op.id);
+    let conv = await repo.get(op.tenantId, id);
+    let blocked = await takeoverBlocker(c.env.DB, conv, op.id);
+    if (blocked === "HELD_BY_ANOTHER_OPERATOR" && (await releaseIfGuestGone(c.env, depsFor(), conv))) {
+      conv = await repo.get(op.tenantId, id);
+      blocked = await takeoverBlocker(c.env.DB, conv, op.id);
+    }
     if (blocked) return fail(c, blocked === "CONVERSATION_NOT_FOUND" ? 404 : 409, blocked);
     if (await takeoverConversation(c.env, depsFor(), op.tenantId, id, op.id)) return c.json({ ok: true });
     // Lost a race between the check and the update: say why from the current state.

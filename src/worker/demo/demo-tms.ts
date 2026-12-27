@@ -10,8 +10,6 @@ import { dayDiff, istDate, istWeekday } from "../../domain/time/ist";
 import type { TmsNdrEvent } from "../../shared/contracts/tms";
 import type { AppEnv } from "../env";
 
-/** Not a secret: it opens nothing but the simulator, and only the demo tenant may hold it. */
-export const DEMO_TMS_KEY = "demo_simulated_tms";
 export const DEMO_AWB_RE = /^DEMO\d{8}$/;
 
 interface Simulated {

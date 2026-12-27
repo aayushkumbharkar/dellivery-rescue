@@ -10,10 +10,11 @@
     "bindings": [
       { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
       { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" },
-      { "name": "DEMO_TMS", "class_name": "DemoTms" }
+      { "name": "DEMO_TMS", "class_name": "DemoTms" },
+      { "name": "GUEST_LIMITER", "class_name": "GuestLimiter" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor", "DemoTms"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor", "DemoTms", "GuestLimiter"] }],
   "vars": {
     "APP_ENV": "test",
     "EVAL_API_ENABLED": "false",

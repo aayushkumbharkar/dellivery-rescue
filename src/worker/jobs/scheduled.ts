@@ -14,6 +14,7 @@ import { OUTCOME_EVENTS_SQL } from "../db/timeline";
 import type { AppEnv } from "../env";
 import { NdrIngestor } from "../ingest/ndr-ingestor";
 import { DEFAULT_POLLER_CONFIG, NdrPoller, type RunReport } from "../ingest/ndr-poller";
+import { sweepGuestTakeovers } from "../console/guest";
 import { credentialStore, ensureDeploymentTenant, TenantConfigError, tmsClientForKey, type ClientDeps } from "../tms/client-factory";
 
 /**
@@ -187,6 +188,10 @@ export async function runScheduled(env: AppEnv, clock: Clock = systemClock, deps
     badSetting = e instanceof TenantConfigError ? e.setting : "UNKNOWN";
   }
   const { recovered, tried } = await recoverStaleActions(env, clock, deps);
+  // Query budget: only on a run that neither recovers nor polls. An abandoned chat can also be taken over at once.
+  if (!tried && !isPollingRun(clock.now())) {
+    await sweepGuestTakeovers(env, { ...deps, clock }).catch((e: unknown) => log.error("guest_sweep_failed", { error: e instanceof Error ? e.name : "unknown" }));
+  }
   if (badSetting !== null) {
     log.error("cron_skipped", { reason: "TENANT_CONFIG", setting: badSetting });
     return { tenant: null, recovered, reminders, skipped: `TENANT_CONFIG:${badSetting}` };

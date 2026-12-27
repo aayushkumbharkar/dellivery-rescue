@@ -83,4 +83,14 @@ Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the I
 - **[ASSUMPTION] A separate demo tenant.** The demo operator works in `dellivery-demo`, not in `dellivery-evaluator`: evaluator cases can hold real sandbox keys, and an operator there could write with them. `dellivery-demo` is refused as `TMS_TENANT_ID` and `EVAL_TENANT_ID`.
 - **[ASSUMPTION] A simulated TMS.** The demo tenant's only credential selects `DemoTms`, a Durable Object that answers the TMS routes from synthetic data. Client, guards, ledger, consent rechecks and verification read are unchanged. The shared TMS request budget does not apply, because no TMS is called.
 - **[ASSUMPTION] Open to anyone.** `POST /api/demo/chats` needs no login, creates one synthetic case and returns a 24-hour link to that chat. It allows 120 new cases an hour and exists only with `DEMO_ENABLED=true`.
-- **Shared operator.** Judges share one `ops_lead` account, so signing out ends every session of that account.
+- **Shared operator.** The demo tenant also has one `ops_lead` with an access key. Its holders share the account, so signing out ends every session of that account.
+
+### Guest console (28 December 2026)
+
+- **[ASSUMPTION] Entry without a key.** `POST /api/console/guest` creates a separate `ops_agent` in `dellivery-demo` for each visitor. M5.6 still holds: every other console route answers 401 without a session. The request body is not read, and a valid session is never replaced.
+- **How a guest is recognised.** By the user id prefix `gst_`, which only the server assigns, so no migration was needed. Each request checks the stored tenant, role and creation time (two hours) and `DEMO_ENABLED`, whatever the session token says.
+- **[ASSUMPTION] Limits.** 10 sessions an hour per network (an IPv4 address or IPv6 /64) and 200 overall; 30 changes a minute per guest and 600 per ten minutes overall. The address is used only as a keyed hash that names a counter.
+- **Why a Durable Object counts.** Cloudflare's rate-limit binding counts per location and is documented as approximate, so it cannot hold an overall limit. SQLite Durable Objects are available on the Free plan and count exactly. Without the limiter, guests are refused.
+- **Abandoned takeovers.** When a guest has signed out or expired, the next takeover first releases the conversation in the normal way. The cron does the same for up to two conversations on each run that neither polls nor recovers a write.
+- **Credentials.** The demo tenant accepts only the simulator's key, and no other tenant accepts that key. This is checked on writing and on reading.
+- **Not limited.** Guest reads are not rate limited, and guest user rows are kept because the timeline and takeover records refer to them.

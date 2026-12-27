@@ -6,9 +6,9 @@
 import { createLogger } from "../../domain/logging/logger";
 import { HttpTmsClient } from "../../tms/http-client";
 import type { Priority } from "../../tms/rate-gate";
-import { deploymentTenantId } from "../config/tenants";
+import { DEMO_TMS_KEY, deploymentTenantId } from "../config/tenants";
 import { CredentialTenantConflictError, TmsCredentialStore, keyringFromEnv, MissingSecretError } from "../db/tms-credential-store";
-import { DEMO_TMS_KEY, demoTmsFetch } from "../demo/demo-tms";
+import { demoTmsFetch } from "../demo/demo-tms";
 import type { AppEnv } from "../env";
 import { DurableRateGate, keyGateStub } from "./durable-rate-gate";
 

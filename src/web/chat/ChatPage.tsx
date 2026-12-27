@@ -164,7 +164,8 @@ function Chat({ token }: { token: string }) {
       </header>
       {view?.demo && (
         <p className="chat-demo" lang="en">
-          Demo: this shipment and its delivery system are simulated.
+          Demo: this shipment and its delivery system are simulated. Other visitors can see and change this chat in the demo console. Do not enter real
+          customer details.
         </p>
       )}
 

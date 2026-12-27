@@ -1,6 +1,7 @@
 /** Worker bindings. Secrets are optional at the type level so /api/ready can report missing ones by NAME. */
 import { tenantConfigProblems } from "./config/tenants";
 import type { ConversationActor } from "./durable/conversation-actor";
+import type { GuestLimiter } from "./durable/guest-limiter";
 import type { TmsKeyGate } from "./durable/tms-key-gate";
 import type { DemoTms } from "./demo/demo-tms";
 
@@ -11,7 +12,9 @@ export interface AppEnv {
   CONVERSATION_ACTOR: DurableObjectNamespace<ConversationActor>;
   /** Simulated TMS of the public demo tenant (demo/demo-tms.ts). */
   DEMO_TMS?: DurableObjectNamespace<DemoTms>;
-  /** "true" opens POST /api/demo/chats (synthetic cases in the demo tenant only). */
+  /** Counters for the demo console's guests (durable/guest-limiter.ts). Without it there are no guests. */
+  GUEST_LIMITER?: DurableObjectNamespace<GuestLimiter>;
+  /** "true" opens POST /api/demo/chats and POST /api/console/guest (both in the demo tenant only). */
   DEMO_ENABLED?: string;
   /** Workers AI binding (LLM_PROVIDER=cloudflare-workers-ai). No credential: the binding authenticates. */
   AI?: Ai;

@@ -9,11 +9,13 @@ It runs on Cloudflare Workers, D1 and Durable Objects, with a Hono API and a Rea
 **<https://dellivery-rescue.aayushkumbharkar53.workers.dev>**
 
 - **Customer chat:** pick a delivery problem and a language on the home page. Each start creates a new synthetic shipment and opens its chat.
-- **Ops console:** [`/console`](https://dellivery-rescue.aayushkumbharkar53.workers.dev/console). The demo access key is supplied with the submission, never in this repository.
+- **Ops console:** [`/console`](https://dellivery-rescue.aayushkumbharkar53.workers.dev/console). Choose **Open demo console** there or on the home page; no key is needed. You get your own temporary guest session for two hours.
 - **Safe by construction:** demo cases live in their own tenant (`dellivery-demo`). Its TMS is a simulator inside the Worker, so nothing done there reaches a real TMS or a real customer. The language model is the deterministic mock.
+- **What a guest can do:** read the masked synthetic cases, take over and release chats, reply, and run actions on the simulated TMS. A guest cannot see unmasked details, create chat links or reach another tenant.
+- **Shared data:** other visitors may see and change the same synthetic cases and conversations. Do not enter real customer details.
 - **Labelled as simulated:** the demo chat and console both say so. There, "verified" means read back from the simulator.
 
-To try it: start a chat, ask for "tomorrow evening" (or another day if tomorrow is a Sunday), then open the same AWB in the console, take the chat over, reply and release it.
+To try it: start a chat, ask for "tomorrow evening" (or another day if tomorrow is a Sunday), then open the demo console, find the same AWB, take the chat over, reply and release it.
 
 This is a demo, not a validated production deployment.
 
@@ -83,17 +85,17 @@ Errors are `{"error": {"code", "message"}}`: 400 invalid body, 401 key refused b
 | Voice | **Interfaces only** (`src/voice`). There is no telephony, speech recognition or call, and nothing uses them yet |
 | Cost metrics | The console can show cost, but nothing records it yet |
 
-## Test evidence (2026-12-27, native Windows)
+## Test evidence (2026-12-28, native Windows)
 
 | Check | Result |
 |---|---|
-| `npm test` | 1,783 passed, 0 failed |
+| `npm test` | 1,805 passed, 0 failed |
 | Typecheck and production build (dry run) | Passed |
 | Held-out paraphrases, mock model | 4 of 8 correct, engine and API alike; 0 forbidden actions |
 | Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
 | Live site, real browser | Passed: home page, console login, filters, metrics, case view, takeover and release, chat to a verified (simulated) booking |
 | Evaluator API, live | Refusals only (missing key, rejected key, unknown conversation). A full conversation with a valid TMS key is **not tested** live |
-| Playwright suite | 2 passed, 2 failed in setup (`npx` cannot be started on Windows), 28 not run |
+| Playwright suite, local Worker | 33 passed, 0 failed |
 | Live sandbox tests | **Not run** on this version |
 
 Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).
@@ -145,6 +147,7 @@ On Windows, start the tests from a path with an uppercase drive letter (`C:\...`
 | `WEBHOOK_SECRET` | Same format; only for TMS webhooks |
 | `TMS_API_KEY`, `TMS_TENANT_ID` | TMS access for polling; set both or neither |
 | `EVAL_API_ENABLED`, `EVAL_TENANT_ID` | Evaluator API, on in `wrangler.jsonc`; its tenant must differ from `TMS_TENANT_ID` |
+| `DEMO_ENABLED` | `true` (set in `wrangler.jsonc`) opens the public demo chats and guest console. Any other value closes both and ends every guest session |
 | `LLM_PROVIDER`, `LLM_MODEL` | `mock` (default) or `cloudflare-workers-ai` |
 | `TMS_BASE_URL`, `TMS_RATE_LIMIT_PER_MINUTE` | TMS address and rate budget |
 

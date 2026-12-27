@@ -74,3 +74,4 @@ body { margin: 0; }
   .lp-steps ol { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 520px) { .lp-steps ol { grid-template-columns: 1fr; } }
+.lp-pitch [role="alert"] { padding: 0.5rem 0.8rem; background: #fde8e6; color: #7d0d0d; }
