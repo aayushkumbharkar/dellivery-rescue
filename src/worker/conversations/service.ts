@@ -24,6 +24,7 @@
 import { LlmGateway } from "../../ai/gateway";
 import { MockProvider } from "../../ai/mock-provider";
 import type { LlmProvider } from "../../ai/provider";
+import { CloudflareWorkersAIProvider, WORKERS_AI_DEFAULT_MODEL, type AiBinding } from "../../ai/workers-ai-provider";
 import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
 import { normalizeReasonCode } from "../../domain/cases/reason";
 import { ConversationEngine, type EngineContext, type EngineState, type TurnResult } from "../../domain/conversation/engine";
@@ -60,7 +61,7 @@ export interface ServiceDeps {
   fetch?: typeof fetch;
   /** Rate-gate / retry sleep override. */
   sleep?: (ms: number) => Promise<void>;
-  /** LLM provider override (tests: spy). Default: MockProvider when LLM_PROVIDER=mock. */
+  /** LLM provider override (tests: spy). Default: LLM_PROVIDER (mock | cloudflare-workers-ai). */
   provider?: LlmProvider;
   /** Log sink override (tests capture lines to prove they are PII-free). */
   logSink?: (line: string) => void;
@@ -97,7 +98,11 @@ const err = (status: ServiceError["status"], code: string, retryAfterSeconds?: n
 
 function providerFor(env: AppEnv, deps: ServiceDeps): LlmProvider | null {
   if (deps.provider) return deps.provider;
-  return env.LLM_PROVIDER === "mock" ? new MockProvider() : null; // Stage 4 adds the Anthropic provider.
+  if (env.LLM_PROVIDER === "mock") return new MockProvider();
+  if (env.LLM_PROVIDER === "cloudflare-workers-ai" && env.AI) {
+    return new CloudflareWorkersAIProvider({ ai: env.AI as AiBinding, model: env.LLM_MODEL || WORKERS_AI_DEFAULT_MODEL });
+  }
+  return null;
 }
 
 const wallNow = (deps: ServiceDeps): number => deps.wallClock?.now() ?? Date.now();

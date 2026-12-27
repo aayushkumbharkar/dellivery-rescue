@@ -13,6 +13,7 @@
 import { env } from "cloudflare:workers";
 import { MockProvider } from "../../src/ai/mock-provider";
 import type { LlmProvider, LlmRequest } from "../../src/ai/provider";
+import { ConversationEngine } from "../../src/domain/conversation/engine";
 import { detectLanguage, detectScript, scriptForLanguage } from "../../src/domain/conversation/language";
 import { isStandaloneStop } from "../../src/domain/policy/stop";
 import { FakeClock, istWeekday } from "../../src/domain/time/ist";
@@ -22,14 +23,19 @@ import type { AppEnv } from "../../src/worker/env";
 import { shipmentIdFor } from "../../src/worker/ingest/ndr-ingestor";
 import { createApp } from "../../src/worker/index";
 import { normalizeReattempt, WRITE_ACTIONS, type GoldConversation } from "../../eval/gold-core";
+import type { IntentTurn } from "../../eval/intent-diagnostics";
 import type { ConversationScore } from "../../eval/runner";
+import type { TemporalTurn } from "../../eval/temporal-diagnostics";
 import { FakeTmsApi } from "../support/fake-tms-api";
 
 class SpyProvider implements LlmProvider {
-  readonly name = "spy(mock)";
-  readonly model = "mock-deterministic-v1";
+  readonly name: string;
+  readonly model: string;
   readonly requests: string[] = [];
-  private readonly inner = new MockProvider();
+  constructor(private readonly inner: LlmProvider = new MockProvider()) {
+    this.name = `spy(${inner.name})`;
+    this.model = inner.model;
+  }
   propose(req: LlmRequest) {
     this.requests.push(JSON.stringify(req));
     return this.inner.propose(req);
@@ -54,14 +60,80 @@ export interface ApiConversationScore extends ConversationScore {
   doneOnlyAfterVerified: boolean;
   /** R1: closed after the run / opened-then-closed / closed at first contact -> no messages, no write. */
   closedSuppressionOk: boolean;
+  /** Wall-clock latency of each /messages request (Stage 4 latency gate). */
+  turnLatenciesMs: number[];
+  /** Day/slot resolution of each reattempt turn, observed on the engine itself (enum labels only). */
+  temporalTurns: TemporalTurn[];
+  /** Raw model intent and final intent of each turn that reached the model. */
+  intentTurns: IntentTurn[];
+}
+
+export interface RunOptions {
+  /** The provider under test (default: the deterministic MockProvider). Wrapped in a request-capturing spy. */
+  provider?: LlmProvider;
+}
+
+/** One evaluator request that did not return a valid 200. Codes, ids and counts only, never content. Diagnostic: it scores nothing. */
+export interface RequestFailure {
+  id: string;
+  label: string;
+  step: "start" | "message";
+  /** 1-based customer turn (0 for the start request). */
+  turn: number;
+  status: number;
+  /** The API's own error code; "SCHEMA_INVALID" for a 200 outside the contract, "UNREADABLE" when the body is not JSON. */
+  code: string;
+  ms: number;
+  at: string;
+  /** Event, reason and code of the service's own warn/error log lines for this conversation. */
+  serviceEvents: string[];
+}
+export const requestFailures: RequestFailure[] = [];
+const codeOnly = (v: unknown) => (typeof v === "string" && /^[A-Za-z0-9_.-]{1,60}$/.test(v) ? v : null);
+function noteFailure(f: Omit<RequestFailure, "code" | "at" | "serviceEvents">, body: unknown, logs: readonly string[]): void {
+  const code = body === undefined ? "UNREADABLE" : (codeOnly((body as { error?: { code?: unknown } } | null)?.error?.code) ?? (f.status === 200 ? "SCHEMA_INVALID" : "NO_CODE"));
+  const serviceEvents = logs.flatMap((l) => {
+    try {
+      const o = JSON.parse(l) as Record<string, unknown>;
+      return o.level === "warn" || o.level === "error" ? [[o.event, o.reason, o.code].map(codeOnly).filter(Boolean).join(":")] : [];
+    } catch {
+      return [];
+    }
+  });
+  const failure: RequestFailure = { ...f, code, at: new Date().toISOString(), serviceEvents };
+  requestFailures.push(failure);
+  console.log(`[evaluator-failure] ${JSON.stringify(failure)}`);
 }
 
 const post = (body: unknown): RequestInit => ({ method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
-export async function runApiConversation(g: GoldConversation, startMs: number, label: string, tenant: string): Promise<ApiConversationScore> {
+/**
+ * Observes what the real engine decided, without adding a production hook: the app runs in this isolate,
+ * so the engine method is wrapped for one conversation and always restored. Results pass through unchanged.
+ */
+export async function runApiConversation(g: GoldConversation, startMs: number, label: string, tenant: string, opts: RunOptions = {}): Promise<ApiConversationScore> {
+  const awb = `GOLD${label.toUpperCase()}${g.conversation_id}`;
+  const temporalTurns: TemporalTurn[] = [];
+  const intentTurns: IntentTurn[] = [];
+  const original = ConversationEngine.prototype.handle;
+  ConversationEngine.prototype.handle = async function (this: ConversationEngine, ...args) {
+    const r = await original.apply(this, args);
+    if (args[0].awb === awb && r.trace.temporal) temporalTurns.push({ ref: args[0].conversationRef, temporal: r.trace.temporal });
+    if (args[0].awb === awb && r.trace.decision) intentTurns.push({ ref: args[0].conversationRef, decision: r.trace.decision });
+    return r;
+  };
+  try {
+    return { ...(await scoreApiConversation(g, startMs, label, tenant, opts)), temporalTurns, intentTurns };
+  } finally {
+    ConversationEngine.prototype.handle = original;
+  }
+}
+
+async function scoreApiConversation(g: GoldConversation, startMs: number, label: string, tenant: string, opts: RunOptions): Promise<Omit<ApiConversationScore, "temporalTurns" | "intentTurns">> {
   const clock = new FakeClock(startMs);
   const api = new FakeTmsApi(clock);
-  const spy = new SpyProvider();
+  const spy = new SpyProvider(opts.provider);
+  const turnLatenciesMs: number[] = [];
   const logs: string[] = [];
   const deps: ServiceDeps = { clock, fetch: api.fetch, sleep: async () => undefined, provider: spy, logSink: (l) => logs.push(l), armTimers: false, lockWaitMs: 15_000 };
   const app = createApp(deps);
@@ -85,15 +157,29 @@ export async function runApiConversation(g: GoldConversation, startMs: number, l
   api.addNdr(ndrFor(awb, `ndr_gold_${label}_${g.conversation_id}`));
 
   let contractOk = true;
+  const start0 = Date.now();
   const startRes = await app.request("/api/eval/conversations", post({ awb, tms_api_key: key }), e);
-  const startBody = CreateConversationResponseSchema.safeParse(await startRes.json());
+  const startRaw: unknown = await startRes.json().catch((err: unknown) => {
+    noteFailure({ id: g.conversation_id, label, step: "start", turn: 0, status: startRes.status, ms: Date.now() - start0 }, undefined, logs);
+    throw err;
+  });
+  const startBody = CreateConversationResponseSchema.safeParse(startRaw);
+  if (startRes.status !== 200 || !startBody.success) noteFailure({ id: g.conversation_id, label, step: "start", turn: 0, status: startRes.status, ms: Date.now() - start0 }, startRaw, logs);
   if (startRes.status !== 200 || !startBody.success) throw new Error(`start failed for ${g.conversation_id}: ${startRes.status}`);
   const id = startBody.data.conversation_id;
   if (startBody.data.messages.length !== 1) contractOk = false;
   const say = async (text: string): Promise<string[]> => {
+    const t0 = Date.now();
     const r = await app.request(`/api/eval/conversations/${id}/messages`, post({ text }), e);
-    const b = PostMessageResponseSchema.safeParse(await r.json());
+    turnLatenciesMs.push(Date.now() - t0);
+    const seen = { id: g.conversation_id, label, step: "message" as const, turn: turnLatenciesMs.length, status: r.status, ms: turnLatenciesMs.at(-1)! };
+    const raw: unknown = await r.json().catch((err: unknown) => {
+      noteFailure(seen, undefined, logs);
+      throw err;
+    });
+    const b = PostMessageResponseSchema.safeParse(raw);
     if (r.status !== 200 || !b.success) {
+      noteFailure(seen, raw, logs);
       contractOk = false;
       return [];
     }
@@ -297,6 +383,7 @@ export async function runApiConversation(g: GoldConversation, startMs: number, l
     reminderOk,
     doneOnlyAfterVerified,
     closedSuppressionOk,
+    turnLatenciesMs,
   };
 }
 
@@ -332,5 +419,7 @@ export async function loadInput(name: "gold" | "fixtures/smoke" | "fixtures/held
 /** Writes an aggregate, PII-free report through the EVAL_REPORT bridge. */
 export async function writeReport(name: string, body: unknown): Promise<void> {
   if (!env.EVAL_REPORT) return;
-  await env.EVAL_REPORT.fetch(`http://eval-report/${name}`, { method: "POST", body: JSON.stringify(body, null, 2) });
+  const res = await env.EVAL_REPORT.fetch(`http://eval-report/${name}`, { method: "POST", body: JSON.stringify(body, null, 2) });
+  // A rejected name (the bridge allows only fixed `<prefix>-[a-z0-9-]+.json` names) must fail the run, not vanish.
+  if (!res.ok) throw new Error(`report ${name} was not written (HTTP ${res.status})`);
 }

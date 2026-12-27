@@ -20,6 +20,12 @@ customer text
   │                 │                                          │
   │                 ◄──────── RecoveryProposal (strict: intent, lang, day/slot, token refs) ◄──┘
   ▼
+intent checks (domain/conversation/intent.ts, concession.ts; Stage 4, D4-9): a discount/refund demand is declined;
+  an insult is not an opt-out and does not hide a real request; an unexplained handoff is asked about once
+  ▼
+explicit day/slot words (domain/conversation/temporal.ts; Stage 4, D4-4 revised): explicit → code decides;
+  ambiguous → ask; unrecognised → the proposal's day/slot
+  ▼
 policy (IST window, Sunday, slots, 6-digit PIN, TMS serviceability, brand-enabled actions)
   ▼
 ONE yes/no readback (templates render values locally)
@@ -38,7 +44,7 @@ verified → "Done…" | otherwise an honest "couldn't confirm yet" + hand-off
 | NDR ingestion | contracts only (`shared/contracts/tms.ts`, `domain.ts` `NdrEvent`) | Stage 2 |
 | TMS adapter (only TMS caller) | `src/tms/port.ts` (interface + route map); `test/support/fake-tms.ts` | HTTP adapter in Stage 2 |
 | Domain / case management | D1 schema (`ndr_cases`, `shipments`) | Stage 3 |
-| Conversation orchestration | `domain/conversation/engine.ts`, `confirm.ts`, `language.ts`, `turn-lock.ts` | working library |
+| Conversation orchestration | `domain/conversation/engine.ts`, `temporal.ts`, `concession.ts`, `intent.ts` (Stage 4), `confirm.ts`, `language.ts`, `turn-lock.ts` | working library |
 | Sensitive-data processing | `domain/privacy/extract.ts`, `crypto.ts`, `llm-guard.ts` | working library |
 | Policy engine | `domain/policy/reattempt.ts`, `stop.ts`, `action-guards.ts` | working library |
 | Action ledger | `domain/ledger/idempotency.ts`, `ledger.ts` (port + in-memory), `executor.ts` | D1 implementation in Stage 2 |

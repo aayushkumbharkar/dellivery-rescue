@@ -24,7 +24,7 @@ export function createApp(deps: Partial<ServiceDeps> = {}) {
 const app = new Hono<{ Bindings: AppEnv }>();
 
 app.get("/api/health", (c) =>
-  c.json({ status: "ok", service: "dellivery-rescue", stage: 3, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
+  c.json({ status: "ok", service: "dellivery-rescue", stage: 4, env: c.env.APP_ENV, llm_provider: c.env.LLM_PROVIDER }),
 );
 
 app.get("/api/ready", async (c) => {

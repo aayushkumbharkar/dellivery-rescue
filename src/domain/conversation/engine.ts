@@ -4,7 +4,9 @@
  *   inbound text
  *     -> deterministic overrides (standalone STOP, NL opt-out, pending yes/no)
  *     -> local privacy extraction (D-1)  -> sanitized text
- *     -> LlmGateway (mock in Stage 1)    -> RecoveryProposal (intent only)
+ *     -> LlmGateway (mock in Stage 1)    -> RecoveryProposal (intent; day/slot only as a fallback)
+ *     -> deterministic checks on that intent (intent.ts): discount/refund demands, abuse vs opt-out, handoff
+ *     -> explicit day/slot words resolved locally (temporal.ts); ambiguous ones are asked, never guessed
  *     -> deterministic policy (dates, Sunday, pincode, enabled actions)
  *     -> ONE concise yes/no readback     -> on "yes": ActionExecutor (verified write)
  *     -> templates render personal details locally
@@ -35,9 +37,12 @@ import { planReattemptDate } from "../policy/reattempt";
 import { detectNaturalLanguageOptOut, isStandaloneStop } from "../policy/stop";
 import { extractSensitive, type CapturableField } from "../privacy/extract";
 import type { Clock } from "../time/ist";
+import { readConcession } from "./concession";
 import { confirmationOf } from "./confirm";
+import { resolveIntent, type IntentTrace } from "./intent";
 import { detectLanguage } from "./language";
 import { T } from "./templates";
+import { readTemporal, type FieldReading, type TemporalReading } from "./temporal";
 
 /** Outcome categories, aligned with the gold label set. */
 export type OutcomeCategory =
@@ -96,11 +101,25 @@ export interface EngineState {
   category: OutcomeCategory;
 }
 
+/** deterministic: explicit words; model: unrecognised, interpreted by the model; carried: from an earlier turn; clarify: ambiguous, asked. */
+export type TemporalSource = "deterministic" | "model" | "carried" | "clarify" | "none";
+
+/** How a reattempt turn's day and slot were decided. Enum labels only; used by the evaluation, never persisted or logged. */
+export interface TemporalTrace {
+  /** The model's raw proposal (null when the provider failed). */
+  model: { dayRef: DayRef | null; slot: Slot | null } | null;
+  final: { dayRef: DayRef | null; slot: Slot | null };
+  source: { day: TemporalSource; slot: TemporalSource };
+}
+
 export interface TurnTrace {
   intent: Intent | null;
   category: OutcomeCategory;
   execution: ExecuteResult | null;
   llm: "ok" | "skipped_withheld" | "blocked_privacy" | "invalid_output" | "provider_error" | "not_called";
+  temporal?: TemporalTrace;
+  /** The model's raw intent and what the engine acted on. Set on every turn that reached the model. */
+  decision?: IntentTrace;
 }
 
 export interface TurnResult {
@@ -119,6 +138,25 @@ const ACTION_ENABLED_KEY: Partial<Record<ActionType, keyof BrandConfig["enabledA
   payment_mode: "payment_mode",
   rto: "rto",
 };
+
+/**
+ * D4-4 (revised). Explicit words win; an ambiguous field is left empty so the engine asks (the model and
+ * any earlier value are ignored for it). Otherwise an earlier answer stands, but if this turn seems to name
+ * another day or time (seen by the rules or by the model) we ask instead of picking one. A bare answer
+ * ("tomorrow") leaves the model nothing to interpret, so its disagreement is ignored. The model fills only
+ * what is left.
+ */
+function resolveTemporal(read: TemporalReading, model: TemporalTrace["model"], earlier: EngineState["partialReattempt"]): TemporalTrace {
+  const pick = <V extends DayRef | Slot>(r: FieldReading<V>, proposed: V | null, stored: V | null): { value: V | null; source: TemporalSource } => {
+    if (r.kind === "explicit") return { value: r.value, source: "deterministic" };
+    if (r.kind === "ambiguous" || (stored && (r.other || (!read.bare && proposed && proposed !== stored)))) return { value: null, source: "clarify" };
+    if (stored) return { value: stored, source: "carried" };
+    return proposed ? { value: proposed, source: "model" } : { value: null, source: "none" };
+  };
+  const day = pick<DayRef>(read.day, !model || model.dayRef === "unspecified" ? null : model.dayRef, earlier?.dayRef ?? null);
+  const slot = pick<Slot>(read.slot, model?.slot ?? null, earlier?.slot ?? null);
+  return { model, final: { dayRef: day.value, slot: slot.value }, source: { day: day.source, slot: slot.source } };
+}
 
 export class ConversationEngine {
   constructor(private readonly deps: EngineDeps) {}
@@ -146,6 +184,12 @@ export class ConversationEngine {
   }
 
   async handle(ctx: EngineContext, prev: EngineState, text: string): Promise<TurnResult> {
+    const decided: { trace?: IntentTrace } = {};
+    const r = await this.handleTurn(ctx, prev, text, decided);
+    return decided.trace ? { ...r, trace: { ...r.trace, decision: decided.trace } } : r;
+  }
+
+  private async handleTurn(ctx: EngineContext, prev: EngineState, text: string, decided: { trace?: IntentTrace }): Promise<TurnResult> {
     const state: EngineState = structuredClone(prev);
     // A reply to a field question (an address line, a PIN) is data, not a language signal.
     const detected = state.awaitingField === null ? detectLanguage(text) : null;
@@ -192,6 +236,13 @@ export class ConversationEngine {
       knownValues: { name: k.name, phone: k.phone, line1: k.address.line1, landmark: k.address.landmark, city: k.address.city, pincode: k.address.pincode },
     });
 
+    if (ex.fieldCapture && readConcession(text) === "request") {
+      // "Give me a refund" in answer to an address question is not an address line.
+      state.awaitingField = null;
+      state.status = "awaiting_reply";
+      state.category = "no_promise";
+      return reply([T.noPromise(lang)], { intent: "discount_demand", category: "no_promise", execution: null, llm: "not_called" });
+    }
     if (ex.fieldCapture) return this.captureField(ctx, state, ex.fieldCapture.field, ex.fieldCapture.value);
 
     // 4. Intent from the model over sanitized text only.
@@ -214,23 +265,31 @@ export class ConversationEngine {
       return this.askNextAddressField(state, "skipped_withheld");
     }
     let intent: Intent;
-    let dayRef: DayRef | null = null;
-    let slot: Slot | null = null;
     if (g.kind === "ok") {
       intent = g.proposal.intent;
-      dayRef = g.proposal.dayRef;
-      slot = g.proposal.slot;
     } else if (g.kind === "blocked_privacy") {
       return reply([T.handoff(lang)], { ...trace(null, "escalate"), llm: g.kind });
     } else {
       // Provider unavailable or invalid: deterministic local baseline over the SANITIZED text.
-      ({ intent, dayRef, slot } = classifySanitized(ex.sanitizedText));
+      // Day and slot come from readTemporal alone: there is no model value to fall back to.
+      ({ intent } = classifySanitized(ex.sanitizedText));
     }
     const llm = g.kind;
+    const read = readTemporal(ex.sanitizedText, this.deps.clock.now());
+    const temporal = resolveTemporal(read, g.kind === "ok" ? { dayRef: g.proposal.dayRef, slot: g.proposal.slot } : null, state.partialReattempt);
+
+    const checked = resolveIntent(ex.sanitizedText, intent, {
+      concession: readConcession(ex.sanitizedText),
+      explicitDay: read.day.kind === "explicit",
+      explicitAddress: ex.address.confidence === "high",
+      alreadyRedirected: state.category === "redirect",
+    });
+    decided.trace = { model: g.kind === "ok" ? intent : null, final: checked.intent, rule: checked.rule };
+    intent = checked.intent;
 
     switch (intent) {
       case "reattempt":
-        return this.planReattempt(state, dayRef, slot, llm);
+        return this.planReattempt(state, temporal, llm);
       case "address_update": {
         if (ex.address.confidence === "high") {
           state.draftAddress = { line1: ex.address.line1, landmark: ex.address.landmark, pincode: ex.address.pincode };
@@ -265,17 +324,19 @@ export class ConversationEngine {
         state.category = "escalate";
         return reply([T.handoff(lang)], { intent, category: "escalate", execution: null, llm });
       default:
-        if (state.partialReattempt && (dayRef || slot)) return this.planReattempt(state, dayRef, slot, llm);
+        // An answer to our day/time question whose intent the model could not tell.
+        if (state.partialReattempt && [temporal.source.day, temporal.source.slot].some((x) => x !== "carried" && x !== "none")) return this.planReattempt(state, temporal, llm);
         return reply([T.redirect(lang)], { intent, category: "clarify", execution: null, llm });
     }
   }
 
-  private planReattempt(state: EngineState, dayRef: DayRef | null, slot: Slot | null, llm: TurnTrace["llm"]): TurnResult {
+  private planReattempt(state: EngineState, temporal: TemporalTrace, llm: TurnTrace["llm"]): TurnResult {
+    const r = this.planResolvedReattempt(state, temporal.final, llm);
+    return { ...r, trace: { ...r.trace, temporal } };
+  }
+
+  private planResolvedReattempt(state: EngineState, merged: TemporalTrace["final"], llm: TurnTrace["llm"]): TurnResult {
     const lang = state.language;
-    const merged = {
-      dayRef: dayRef && dayRef !== "unspecified" ? dayRef : (state.partialReattempt?.dayRef ?? null),
-      slot: slot ?? state.partialReattempt?.slot ?? null,
-    };
     state.category = "reattempt";
     if (!merged.dayRef || !merged.slot) {
       state.partialReattempt = merged;

@@ -8,6 +8,8 @@ export interface AppEnv {
   ASSETS?: Fetcher;
   TMS_KEY_GATE: DurableObjectNamespace<TmsKeyGate>;
   CONVERSATION_ACTOR: DurableObjectNamespace<ConversationActor>;
+  /** Workers AI binding (LLM_PROVIDER=cloudflare-workers-ai). No credential: the binding authenticates. */
+  AI?: Ai;
 
   APP_ENV: string;
   EVAL_API_ENABLED: string;
@@ -30,7 +32,6 @@ export interface AppEnv {
   CHAT_LINK_SECRET?: string;
   /** base64 32 bytes; derives per-tenant webhook path tokens. Optional until webhooks are registered. */
   WEBHOOK_SECRET?: string;
-  ANTHROPIC_API_KEY?: string;
 }
 
 export const REQUIRED_KEY_SECRETS = ["DATA_ENCRYPTION_KEY", "CREDENTIAL_ENCRYPTION_KEY", "IDENTITY_HMAC_KEY", "CHAT_LINK_SECRET"] as const;
@@ -52,8 +53,8 @@ function isBase64Key32(v: string | undefined): boolean {
 /** Names (never values) of secrets that are missing or malformed. */
 export function configProblems(env: AppEnv): string[] {
   const problems: string[] = REQUIRED_KEY_SECRETS.filter((k) => !isBase64Key32(env[k]));
-  if (env.LLM_PROVIDER === "anthropic" && !env.ANTHROPIC_API_KEY) problems.push("ANTHROPIC_API_KEY");
-  if (env.LLM_PROVIDER !== "mock" && env.LLM_PROVIDER !== "anthropic") problems.push("LLM_PROVIDER");
+  if (env.LLM_PROVIDER === "cloudflare-workers-ai" && !env.AI) problems.push("AI");
+  if (env.LLM_PROVIDER !== "mock" && env.LLM_PROVIDER !== "cloudflare-workers-ai") problems.push("LLM_PROVIDER");
   // R4: explicit tenant identity; readiness fails rather than defaulting a tenant.
   problems.push(...tenantConfigProblems(env));
   return problems;

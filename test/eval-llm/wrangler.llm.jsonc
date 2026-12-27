@@ -1,0 +1,27 @@
+// Test-only Wrangler config for the Stage 4 real-model gate (npm run eval:llm).
+// Same as test/workers/wrangler.test.jsonc plus the Workers AI binding. The AI binding is
+// the ONLY remote binding: D1, Durable Objects and the TMS (fake) stay local, and only
+// inference runs on Cloudflare (authenticated by the developer's Wrangler login; no key).
+// It lives in test/ so Wrangler never loads the repository-root .dev.vars.
+{
+  "name": "dellivery-rescue-eval-llm",
+  "main": "../../src/worker/index.ts",
+  "compatibility_date": "2026-12-17",
+  "d1_databases": [{ "binding": "DB", "database_name": "dellivery-rescue-test", "migrations_dir": "../../migrations" }],
+  "durable_objects": {
+    "bindings": [
+      { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
+      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] }],
+  "ai": { "binding": "AI", "remote": true },
+  "vars": {
+    "APP_ENV": "test",
+    "EVAL_API_ENABLED": "false",
+    "LLM_PROVIDER": "cloudflare-workers-ai",
+    "LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
+    "TMS_BASE_URL": "http://tms.invalid",
+    "TMS_RATE_LIMIT_PER_MINUTE": "20"
+  }
+}

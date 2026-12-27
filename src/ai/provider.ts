@@ -3,9 +3,8 @@
  * placeholder-tokenized text and return a typed RecoveryProposal. They never
  * perform side effects and never see customer PII.
  *
- * Stage 1 ships MockProvider only. An Anthropic provider (model
- * "claude-haiku-5-5") is added in Stage 4 behind this same interface, reading
- * ANTHROPIC_API_KEY from platform secrets.
+ * Stage 1 ships MockProvider only. Stage 4 adds CloudflareWorkersAIProvider
+ * ("@cf/zai-org/glm-4.7-flash" through the AI binding) behind this same interface.
  */
 import type { ConversationStateName, Language } from "../shared/contracts/domain";
 import type { ReasonCode } from "../shared/contracts/tms";
@@ -22,6 +21,8 @@ export interface LlmRequest {
 export interface LlmUsage {
   inputTokens: number;
   outputTokens: number;
+  /** Actual neurons when the provider reports them (Workers AI usage.neurons); absent otherwise. */
+  neurons?: number;
 }
 
 export interface LlmProvider {

@@ -142,7 +142,9 @@ describe("fenced D1 turn lease", () => {
     const { id } = await opened(r);
     const texts = ["tomorrow evening please", "tomorrow morning please", "what is this about?", "tomorrow afternoon", "ok"];
     const results = await Promise.all(texts.map((t) => r.say(id, t)));
-    for (const x of results) expect([200, 409]).toContain(x.status);
+    // A reply costs up to 4 TMS reads (final pre-reply check) against 20/min per key, so this burst can be
+    // rate limited: such a turn answers 503 TMS_RATE_LIMITED and commits nothing (checked below).
+    for (const x of results) expect([200, 409, "503:TMS_RATE_LIMITED"]).toContain(x.status === 503 ? `503:${x.body.error?.code}` : x.status);
     const committed = results.filter((x) => x.status === 200).length;
     expect(committed).toBeGreaterThanOrEqual(1);
     await expectConsistent(r.tenant, id, committed);

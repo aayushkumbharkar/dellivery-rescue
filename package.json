@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "npm run build:web && npm run db:migrate:local && npm run dev:api",
     "dev:api": "node scripts/check-env.mjs && wrangler dev",
-    "dev:api:nosecrets": "wrangler dev --env-file config/smoke.env",
+    "dev:api:nosecrets": "wrangler dev --local --env-file config/smoke.env",
     "dev:web": "vite --config vite.config.ts",
     "build": "npm run typecheck && npm run build:web && npm run build:worker",
     "build:web": "vite build --config vite.config.ts",
@@ -23,6 +23,7 @@
     "test:e2e": "playwright test",
     "eval:gold": "vitest run --project eval --project eval-api",
     "eval:measure": "vitest run --project eval test/eval/measure.eval.test.ts",
+    "eval:llm": "vitest run --config vitest.llm.config.ts",
     "env:check": "node scripts/check-env.mjs",
     "env:check:live": "node scripts/check-env.mjs --profile live",
     "env:init": "node scripts/check-env.mjs --init-missing",

@@ -57,7 +57,6 @@ const SPEC = {
   EVAL_TENANT_ID: { required: () => false, check: (v) => /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/.test(v) },
   CREDENTIAL_KEY_VERSION: { required: () => false, check: (v) => /^[1-9]\d*$/.test(v) },
   CREDENTIAL_ENCRYPTION_KEY_PREVIOUS: { required: () => false, check: isB64Key32 },
-  ANTHROPIC_API_KEY: { required: () => false, check: (v) => v.length > 0 },
 };
 
 function parse(text) {
