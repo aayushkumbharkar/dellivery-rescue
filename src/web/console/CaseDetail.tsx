@@ -182,7 +182,9 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
       ))}
 
       {latest && (
-        <div style={box}>
+        <div style={box} className="ops-forms">
+          <h3>Human takeover</h3>
+          <p>{mine ? "You are answering this customer. The agent stays silent until you release the chat." : "Take over to answer the customer yourself. The agent then stays silent."}</p>
           <div style={row}>
             {!mine && (
               <button type="button" disabled={busy} onClick={() => run(async () => (await api(`/conversations/${latest.id}/takeover`, {}), "You have the conversation."))}>
@@ -209,7 +211,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
                 });
               }}
             >
-              <input name="text" required aria-label="Message to the customer" style={{ minWidth: "24rem" }} />
+              <input name="text" required placeholder="Write to the customer" aria-label="Message to the customer" style={{ minWidth: "24rem" }} />
               <button type="submit" disabled={busy}>
                 Send
               </button>
@@ -218,7 +220,7 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
         </div>
       )}
 
-      <div style={box}>
+      <div style={box} className="ops-forms">
         <h3>Actions</h3>
         <form
           style={row}

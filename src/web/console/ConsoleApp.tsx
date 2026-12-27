@@ -48,7 +48,9 @@ export function ConsoleApp() {
       <Problem text={error} />
       {operator === undefined && <p>Loading…</p>}
       {operator === null && (
-        <form onSubmit={login} style={row}>
+        <form onSubmit={login} className="ops-login">
+          <h2>Sign in</h2>
+          <p>Enter the operator access key you were given. It starts with “drk_”.</p>
           <label>
             Access key <input type="password" name="accessKey" required autoComplete="current-password" />
           </label>

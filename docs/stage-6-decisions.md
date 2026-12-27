@@ -77,3 +77,10 @@ Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the I
 - Call-only and time-bound wishes are not an opt-out, during a takeover or otherwise (owner policy 2). Operator messages wait for the end of a hold (`409 CONTACT_HOLD`) or until the customer takes it back. The case view shows both.
 - The agent re-checks takeover (in D1, then with the actor) and opt-out immediately before each write.
 - A takeover during a turn whose TMS write already landed leaves the ledger verified but that turn uncommitted (Stage 3 behaviour, unchanged).
+
+## Public demo (27 December 2026)
+
+- **[ASSUMPTION] A separate demo tenant.** The demo operator works in `dellivery-demo`, not in `dellivery-evaluator`: evaluator cases can hold real sandbox keys, and an operator there could write with them. `dellivery-demo` is refused as `TMS_TENANT_ID` and `EVAL_TENANT_ID`.
+- **[ASSUMPTION] A simulated TMS.** The demo tenant's only credential selects `DemoTms`, a Durable Object that answers the TMS routes from synthetic data. Client, guards, ledger, consent rechecks and verification read are unchanged. The shared TMS request budget does not apply, because no TMS is called.
+- **[ASSUMPTION] Open to anyone.** `POST /api/demo/chats` needs no login, creates one synthetic case and returns a 24-hour link to that chat. It allows 120 new cases an hour and exists only with `DEMO_ENABLED=true`.
+- **Shared operator.** Judges share one `ops_lead` account, so signing out ends every session of that account.

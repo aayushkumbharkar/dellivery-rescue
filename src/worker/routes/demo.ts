@@ -35,7 +35,7 @@ const REMARKS: Record<ReasonCode, string> = {
   COD_NOT_READY: "Cash was not ready",
 };
 const BRANDS = ["Demo Threads", "Demo Kitchen", "Demo Books"];
-const PEOPLE = ["Asha Demo", "Ravi Demo", "Meena Demo", "Karthik Demo", "Farah Demo", "Dev Demo"];
+const PEOPLE = ["Asha Sample", "Ravi Sample", "Meena Sample", "Karthik Sample", "Farah Sample", "Dev Sample"];
 const PLACES: [line1: string, city: string, pincode: string][] = [
   ["12 Sample Street", "Bengaluru", "560001"],
   ["7 Example Marg", "New Delhi", "110001"],

@@ -4,6 +4,17 @@ AI-assisted resolution of failed deliveries (NDRs) for Dellivery: it reads NDRs 
 
 It runs on Cloudflare Workers, D1 and Durable Objects, with a Hono API and a React SPA in TypeScript.
 
+## Live demo
+
+**<https://dellivery-rescue.aayushkumbharkar53.workers.dev>**
+
+- **Customer chat:** pick a delivery problem and a language on the home page. Each start creates a new synthetic shipment and opens its chat.
+- **Ops console:** [`/console`](https://dellivery-rescue.aayushkumbharkar53.workers.dev/console). The demo access key is supplied with the submission, never in this repository.
+- **Safe by construction:** demo cases live in their own tenant (`dellivery-demo`). Its TMS is a simulator inside the Worker, so nothing done there reaches a real TMS or a real customer. The language model is the deterministic mock.
+- **Evaluator API:** enabled at `/api/eval/conversations`. It uses the TMS key given in the request and does reach the real TMS sandbox.
+
+This is a demo, not a validated production deployment.
+
 ## Status (2026-12-27)
 
 | Stage | Scope | Status |
@@ -15,7 +26,7 @@ It runs on Cloudflare Workers, D1 and Durable Objects, with a Hono API and a Rea
 | 5 | Customer web chat over signed, expiring links | Implemented |
 | 6 | Ops console | Implemented |
 | 7 | Good-to-have and bonus work | **In progress, not complete** (see [Open work](#open-work)) |
-| 8 | Hardening and validation of a deployment | Not started |
+| 8 | Hardening and validation of a deployment | Not started; a public demo is deployed (below) |
 
 "Implemented" means built and covered by local tests. It has not been validated in production.
 
@@ -98,7 +109,7 @@ On Windows, start the tests from a path with an uppercase drive letter (`C:\...`
 | `OPERATOR_SESSION_SECRET` | Same format; without it the console answers 503 |
 | `WEBHOOK_SECRET` | Same format; only for TMS webhooks |
 | `TMS_API_KEY`, `TMS_TENANT_ID` | TMS access for polling; set both or neither |
-| `EVAL_API_ENABLED`, `EVAL_TENANT_ID` | Evaluator API, off by default; its tenant must differ from `TMS_TENANT_ID` |
+| `EVAL_API_ENABLED`, `EVAL_TENANT_ID` | Evaluator API, on in `wrangler.jsonc`; its tenant must differ from `TMS_TENANT_ID` |
 | `LLM_PROVIDER`, `LLM_MODEL` | `mock` (default) or `cloudflare-workers-ai` |
 | `TMS_BASE_URL`, `TMS_RATE_LIMIT_PER_MINUTE` | TMS address and rate budget |
 
