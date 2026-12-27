@@ -64,9 +64,10 @@ let status;
 try {
   const file = path.join(dir, "operator.sql");
   writeFileSync(file, made.statements.map((s) => `${inlineSql(s)};\n`).join(""), { mode: 0o600 });
-  const wrangler = ["wrangler", "d1", "execute", "DB", args.remote ? "--remote" : "--local", "--yes", "--file", file];
+  // wrangler's own entry file, run by Node: `npx` cannot be started without a shell on Windows.
+  const wrangler = [path.resolve("node_modules/wrangler/bin/wrangler.js"), "d1", "execute", "DB", args.remote ? "--remote" : "--local", "--yes", "--file", file];
   for (const flag of ["persist-to", "config"]) if (args[flag]) wrangler.push(`--${flag}`, args[flag]);
-  status = spawnSync("npx", wrangler, { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, CI: "1" } }).status;
+  status = spawnSync(process.execPath, wrangler, { stdio: ["ignore", "ignore", "inherit"], env: { ...process.env, CI: "1" } }).status;
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

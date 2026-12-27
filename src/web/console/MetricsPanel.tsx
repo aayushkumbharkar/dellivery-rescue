@@ -78,7 +78,17 @@ export function MetricsPanel() {
       </form>
       <Problem text={error} />
       {metrics && (
-        <table style={{ borderCollapse: "collapse" }}>
+        <>
+        <dl className="ops-tiles">
+          {[["Failed deliveries", metrics.cases], ["Resolved", metrics.resolved], ["Escalated to a person", metrics.escalations.cases], ["Opted out", metrics.optOuts.suppressed]].map(([label, value]) => (
+            <div key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </div>
+          ))}
+        </dl>
+        <div className="ops-scroll">
+        <table style={{ borderCollapse: "collapse", width: "100%" }}>
           <tbody>
             {rows(metrics).map(([label, value]) => (
               <tr key={label}>
@@ -88,6 +98,8 @@ export function MetricsPanel() {
             ))}
           </tbody>
         </table>
+        </div>
+        </>
       )}
     </section>
   );

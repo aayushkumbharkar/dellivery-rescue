@@ -14,6 +14,9 @@
  */
 export const TENANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
 
+/** The public demo's own tenant. It can never be configured as the production or evaluator tenant. */
+export const DEMO_TENANT_ID = "dellivery-demo";
+
 export interface TenantEnv {
   EVAL_API_ENABLED?: string;
   TMS_API_KEY?: string;
@@ -21,7 +24,7 @@ export interface TenantEnv {
   EVAL_TENANT_ID?: string;
 }
 
-const valid = (v: string | undefined): v is string => typeof v === "string" && TENANT_ID_RE.test(v);
+const valid = (v: string | undefined): v is string => typeof v === "string" && TENANT_ID_RE.test(v) && v !== DEMO_TENANT_ID;
 
 /** Names (never values) of tenant settings that are missing or invalid. */
 export function tenantConfigProblems(env: TenantEnv): string[] {

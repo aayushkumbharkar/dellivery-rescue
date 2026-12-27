@@ -25,14 +25,17 @@
   "durable_objects": {
     "bindings": [
       { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
-      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" }
+      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" },
+      { "name": "DEMO_TMS", "class_name": "DemoTms" }
     ]
   },
   // Stage 4: Workers AI for LLM_PROVIDER=cloudflare-workers-ai (local dev and evaluation only;
   // inference runs remotely, everything else locally). The default provider stays "mock".
   "ai": { "binding": "AI", "remote": true },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] }
+    { "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] },
+    // Simulated TMS of the public demo tenant.
+    { "tag": "v2", "new_sqlite_classes": ["DemoTms"] }
   ],
   // Stage 2: every 5 min — stale-action recovery + bounded NDR polling (resumable from D1).
   "triggers": { "crons": ["*/5 * * * *"] },
@@ -40,6 +43,7 @@
     "APP_ENV": "development",
     "EVAL_API_ENABLED": "true",
     "EVAL_TENANT_ID": "dellivery-evaluator",
+    "DEMO_ENABLED": "true",
     "LLM_PROVIDER": "mock",
     "LLM_MODEL": "@cf/zai-org/glm-4.7-flash",
     "TMS_BASE_URL": "https://d2fx6o52qv8n2b.cloudfront.net",

@@ -12,11 +12,13 @@ import { runScheduled } from "./jobs/scheduled";
 import type { ServiceDeps } from "./conversations/service";
 import { chatRoutes } from "./routes/chat";
 import { consoleRoutes } from "./routes/console";
+import { demoRoutes } from "./routes/demo";
 import { evalRoutes } from "./routes/eval";
 import { webhookRoutes } from "./routes/webhooks";
 
 export { ConversationActor } from "./durable/conversation-actor";
 export { TmsKeyGate } from "./durable/tms-key-gate";
+export { DemoTms } from "./demo/demo-tms";
 
 /**
  * Builds the app. Tests (and the gold API eval) pass service overrides: a fake clock,
@@ -53,6 +55,7 @@ app.get("/api/ready", async (c) => {
 });
 
 app.route("/api/chat", chatRoutes(deps));
+app.route("/api/demo", demoRoutes(deps));
 app.route("/api/eval", evalRoutes(deps));
 app.route("/api/webhooks", webhookRoutes());
 app.route("/api/console", consoleRoutes(deps));

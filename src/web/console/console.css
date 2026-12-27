@@ -1,0 +1,40 @@
+/* Look of the Ops console; its structure stays in the components. */
+body { margin: 0; }
+.ops { min-height: 100vh; box-sizing: border-box; background: #eef3f9; color: #1b2a41; font: 0.9375rem/1.5 "Segoe UI", system-ui, "Noto Sans", "Noto Sans Devanagari", "Noto Sans Tamil", sans-serif; padding: 0 max(1rem, calc((100vw - 76rem) / 2)) 3rem; }
+.ops *, .ops *::before { box-sizing: border-box; }
+.ops h1, .ops h2, .ops h3 { font-family: Bahnschrift, "DIN Alternate", "Roboto Condensed", "Arial Narrow", sans-serif; line-height: 1.15; }
+.ops h1 { margin: 0; font-size: 1.5rem; }
+.ops h2 { font-size: 1.6rem; margin: 1rem 0; overflow-wrap: anywhere; }
+.ops h3 { margin: 0 0 0.6rem; font-size: 1.15rem; }
+.ops-top { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin: 0 calc(-1 * max(1rem, calc((100vw - 76rem) / 2))) 1.25rem; padding: 0.9rem max(1rem, calc((100vw - 76rem) / 2)); background: #12284c; color: #fff; }
+.ops-top a { color: #fff; }
+.ops nav { margin-bottom: 1rem; }
+.ops nav span { margin-left: auto; }
+.ops nav button[aria-current="page"] { background: #12284c; color: #fff; }
+.ops button { font: inherit; font-weight: 600; padding: 0.45rem 0.9rem; border: 1px solid #12284c; border-radius: 4px; background: #fff; color: #12284c; cursor: pointer; }
+.ops button:hover:not(:disabled) { background: #dfeaf6; }
+.ops button[type="submit"] { background: #12284c; color: #fff; }
+.ops button[type="submit"]:hover:not(:disabled) { background: #0b1c38; }
+.ops button:disabled { opacity: 0.5; cursor: default; }
+.ops input, .ops select { font: inherit; max-width: 100%; padding: 0.42rem 0.55rem; border: 1px solid #7f93ae; border-radius: 4px; background: #fff; color: inherit; }
+.ops :is(a, button, input, select):focus-visible { outline: 3px solid #1a66d6; outline-offset: 2px; }
+.ops p[role="status"] { padding: 0.6rem 0.9rem; background: #d9f0e6; border-left: 4px solid #0a6b4b; }
+.ops p[role="alert"] { padding: 0.6rem 0.9rem; background: #fde8e6; border-left: 4px solid #a00; }
+.ops form label { font-weight: 600; }
+.ops form label > :is(select, input) { font-weight: 400; }
+.ops-scroll { overflow-x: auto; background: #fff; border: 1px solid #c9d6e6; border-radius: 4px; }
+.ops-scroll th { white-space: nowrap; background: #dfeaf6; }
+.ops-scroll td button { white-space: nowrap; padding: 0.2rem 0.5rem; }
+.ops-scroll + div { margin-top: 0.75rem; }
+.ops-badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 3px; background: #dfeaf6; }
+.ops-badge[data-status="resolved"] { background: #d0eddf; color: #074d36; }
+.ops-badge[data-status="escalated"], .ops-badge[data-status="needs_ops_review"] { background: #ffe08a; color: #4a3500; }
+.ops-badge[data-status="closed"] { background: #e2e4e9; }
+.ops-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: 0.75rem; margin: 0 0 0.75rem; }
+.ops-tiles div { background: #fff; border: 1px solid #c9d6e6; border-radius: 4px; padding: 0.9rem 1rem; }
+.ops-tiles dd { margin: 0; font: 700 2rem/1.1 Bahnschrift, "DIN Alternate", "Arial Narrow", sans-serif; }
+.ops-messages { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.ops-messages li { max-width: 42rem; padding: 0.55rem 0.8rem; background: #eef3f9; border-radius: 4px; overflow-wrap: anywhere; }
+.ops-messages li[data-sender="customer"] { background: #fff4d1; margin-left: 2rem; }
+.ops-messages li[data-sender="operator"] { background: #d9f0e6; }
+.ops ol li { overflow-wrap: anywhere; margin-bottom: 0.25rem; }

@@ -171,9 +171,9 @@ export function CaseDetail({ caseId, operator, onBack }: { caseId: string; opera
             Conversation: {c.state} ({c.channel}, {c.language}; reminder {c.reminderStatus}; confirmation {c.confirmationStatus})
           </h3>
           <p>Collected: {Object.entries(c.collectedFields).filter(([, v]) => v).map(([k, v]) => `${k}=${String(v)}`).join(", ") || "nothing yet"}</p>
-          <ul>
+          <ul className="ops-messages">
             {c.messages.map((m) => (
-              <li key={m.id}>
+              <li key={m.id} data-sender={m.sender}>
                 <strong>{m.sender}</strong> <small>{when(m.at)}</small>: {m.text}
               </li>
             ))}

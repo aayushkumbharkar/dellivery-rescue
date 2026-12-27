@@ -9,10 +9,11 @@
   "durable_objects": {
     "bindings": [
       { "name": "TMS_KEY_GATE", "class_name": "TmsKeyGate" },
-      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" }
+      { "name": "CONVERSATION_ACTOR", "class_name": "ConversationActor" },
+      { "name": "DEMO_TMS", "class_name": "DemoTms" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor"] }],
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["TmsKeyGate", "ConversationActor", "DemoTms"] }],
   "vars": {
     "APP_ENV": "test",
     "EVAL_API_ENABLED": "false",

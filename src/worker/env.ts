@@ -2,12 +2,17 @@
 import { tenantConfigProblems } from "./config/tenants";
 import type { ConversationActor } from "./durable/conversation-actor";
 import type { TmsKeyGate } from "./durable/tms-key-gate";
+import type { DemoTms } from "./demo/demo-tms";
 
 export interface AppEnv {
   DB: D1Database;
   ASSETS?: Fetcher;
   TMS_KEY_GATE: DurableObjectNamespace<TmsKeyGate>;
   CONVERSATION_ACTOR: DurableObjectNamespace<ConversationActor>;
+  /** Simulated TMS of the public demo tenant (demo/demo-tms.ts). */
+  DEMO_TMS?: DurableObjectNamespace<DemoTms>;
+  /** "true" opens POST /api/demo/chats (synthetic cases in the demo tenant only). */
+  DEMO_ENABLED?: string;
   /** Workers AI binding (LLM_PROVIDER=cloudflare-workers-ai). No credential: the binding authenticates. */
   AI?: Ai;
 

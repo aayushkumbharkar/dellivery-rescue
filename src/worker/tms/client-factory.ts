@@ -8,6 +8,7 @@ import { HttpTmsClient } from "../../tms/http-client";
 import type { Priority } from "../../tms/rate-gate";
 import { deploymentTenantId } from "../config/tenants";
 import { CredentialTenantConflictError, TmsCredentialStore, keyringFromEnv, MissingSecretError } from "../db/tms-credential-store";
+import { DEMO_TMS_KEY, demoTmsFetch } from "../demo/demo-tms";
 import type { AppEnv } from "../env";
 import { DurableRateGate, keyGateStub } from "./durable-rate-gate";
 
@@ -24,6 +25,10 @@ export function credentialStore(env: AppEnv): TmsCredentialStore {
 }
 
 export async function tmsClientForKey(env: AppEnv, apiKey: string, priority: Priority, deps: ClientDeps = {}): Promise<HttpTmsClient> {
+  // The demo credential never leaves the Worker: no TMS address, no network fetch, so no shared budget either.
+  if (apiKey === DEMO_TMS_KEY) {
+    return new HttpTmsClient({ baseUrl: "https://demo-tms.invalid", apiKey, gate: { acquire: async () => ({ waitMs: 0 }), pause: async () => undefined }, priority, fetch: demoTmsFetch(env) });
+  }
   if (!env.TMS_BASE_URL) throw new MissingSecretError("TMS_BASE_URL");
   if (!env.IDENTITY_HMAC_KEY) throw new MissingSecretError("IDENTITY_HMAC_KEY");
   const { stub } = await keyGateStub(env.TMS_KEY_GATE, env.IDENTITY_HMAC_KEY, apiKey);

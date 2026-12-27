@@ -5,6 +5,7 @@ import { CaseDetail } from "./CaseDetail";
 import { MetricsPanel } from "./MetricsPanel";
 import { Queue } from "./Queue";
 import { errorText, Problem, row } from "./ui";
+import "./console.css";
 
 export function ConsoleApp() {
   const [operator, setOperator] = useState<Operator | null | undefined>(undefined);
@@ -39,8 +40,11 @@ export function ConsoleApp() {
   };
 
   return (
-    <main style={{ fontFamily: "system-ui, sans-serif", maxWidth: 1100, margin: "1rem auto", padding: "0 1rem", lineHeight: 1.45 }}>
-      <h1>Ops console</h1>
+    <main className="ops">
+      <header className="ops-top">
+        <h1>Ops console</h1>
+        <a href="/">Dellivery Rescue home</a>
+      </header>
       <Problem text={error} />
       {operator === undefined && <p>Loading…</p>}
       {operator === null && (
@@ -54,10 +58,10 @@ export function ConsoleApp() {
       {operator && (
         <>
           <nav style={row}>
-            <button type="button" onClick={() => (setTab("queue"), setCaseId(null))}>
+            <button type="button" aria-current={tab === "queue" ? "page" : undefined} onClick={() => (setTab("queue"), setCaseId(null))}>
               Queue
             </button>
-            <button type="button" onClick={() => (setTab("metrics"), setCaseId(null))}>
+            <button type="button" aria-current={tab === "metrics" ? "page" : undefined} onClick={() => (setTab("metrics"), setCaseId(null))}>
               Metrics
             </button>
             <span>

@@ -90,6 +90,7 @@ export function Queue({ onOpen }: { onOpen: (caseId: string) => void }) {
       {data && (
         <>
           <p>{data.total} case(s)</p>
+          <div className="ops-scroll">
           <table style={{ borderCollapse: "collapse", width: "100%" }}>
             <thead>
               <tr>
@@ -110,7 +111,9 @@ export function Queue({ onOpen }: { onOpen: (caseId: string) => void }) {
                   </td>
                   <td style={cell}>{c.brand}</td>
                   <td style={cell}>{c.reason}</td>
-                  <td style={cell}>{c.outcome ? `${c.status} (${c.outcome})` : c.status}</td>
+                  <td style={cell}>
+                    <span className="ops-badge" data-status={c.status}>{c.outcome ? `${c.status} (${c.outcome})` : c.status}</span>
+                  </td>
                   <td style={cell}>{c.conversationState ?? "none"}</td>
                   <td style={cell}>{c.language ?? "—"}</td>
                   <td style={cell}>{[c.escalated && "escalated", c.optedOut && "opted out"].filter(Boolean).join(", ")}</td>
@@ -119,6 +122,7 @@ export function Queue({ onOpen }: { onOpen: (caseId: string) => void }) {
               ))}
             </tbody>
           </table>
+          </div>
           <div style={row}>
             <button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)}>
               Previous
