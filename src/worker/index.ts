@@ -10,6 +10,7 @@ import { Hono } from "hono";
 import { configProblems, evalApiEnabled, type AppEnv } from "./env";
 import { runScheduled } from "./jobs/scheduled";
 import type { ServiceDeps } from "./conversations/service";
+import { BUSY_RETRY_SECONDS, isDatabaseBusy, withReadRetry } from "./db/read-retry";
 import { chatRoutes } from "./routes/chat";
 import { consoleRoutes } from "./routes/console";
 import { demoRoutes } from "./routes/demo";
@@ -55,6 +56,12 @@ app.get("/api/ready", async (c) => {
   );
 });
 
+// Reads survive a moment of database overload; it repeats no write.
+app.use("/api/*", async (c, next) => {
+  if (c.env.DB) c.env = { ...c.env, DB: withReadRetry(c.env.DB) };
+  await next();
+});
+
 app.route("/api/chat", chatRoutes(deps));
 app.route("/api/demo", demoRoutes(deps));
 app.route("/api/eval", evalRoutes(deps));
@@ -66,6 +73,12 @@ app.notFound((c) => c.json({ error: { code: "NOT_FOUND", message: "Not found" } 
 app.onError((err, c) => {
   // Error name only: messages can contain request data.
   console.error(JSON.stringify({ level: "error", path: new URL(c.req.url).pathname, error: err instanceof Error ? err.name : "unknown" }));
+  // The public demo says that this passes. A failed write may still have been stored, so it does not say "nothing happened".
+  if (isDatabaseBusy(err) && /^\/api\/(console|demo)\//.test(c.req.path)) {
+    c.header("Retry-After", String(BUSY_RETRY_SECONDS));
+    const message = c.req.method === "GET" ? `The demo is very busy. Try again in ${BUSY_RETRY_SECONDS} seconds` : `The demo is very busy, and this may not have been saved. Wait ${BUSY_RETRY_SECONDS} seconds and check the case before you repeat it`;
+    return c.json({ error: { code: "DATABASE_BUSY", message } }, 503);
+  }
   return c.json({ error: { code: "INTERNAL", message: "Internal error" } }, 500);
 });
 

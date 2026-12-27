@@ -90,8 +90,46 @@ Definitions follow `evaluation-plan.md` §2; cohort = cases **created** in the I
 - **[ASSUMPTION] Entry without a key.** `POST /api/console/guest` creates a separate `ops_agent` in `dellivery-demo` for each visitor. M5.6 still holds: every other console route answers 401 without a session. The request body is not read, and a valid session is never replaced.
 - **Operator sign-in has its own page.** Without a session, `/console` shows only the demo entry; operators use `/console/operator-login`. This only tidies the public page: the login API is unchanged and is what protects access.
 - **How a guest is recognised.** By the user id prefix `gst_`, which only the server assigns, so no migration was needed. Each request checks the stored tenant, role and creation time (two hours) and `DEMO_ENABLED`, whatever the session token says.
-- **[ASSUMPTION] Limits.** 10 sessions an hour per network (an IPv4 address or IPv6 /64) and 200 overall; 30 changes a minute per guest and 600 per ten minutes overall. The address is used only as a keyed hash that names a counter.
-- **Why a Durable Object counts.** Cloudflare's rate-limit binding counts per location and is documented as approximate, so it cannot hold an overall limit. SQLite Durable Objects are available on the Free plan and count exactly. Without the limiter, guests are refused.
 - **Abandoned takeovers.** When a guest has signed out or expired, the next takeover first releases the conversation in the normal way. The cron does the same for up to two conversations on each run that neither polls nor recovers a write.
 - **Credentials.** The demo tenant accepts only the simulator's key, and no other tenant accepts that key. This is checked on writing and on reading.
-- **Not limited.** Guest reads are not rate limited, and guest user rows are kept because the timeline and takeover records refer to them.
+- **Not limited.** Guest reads are not rate limited.
+
+### Guest limits (28 December 2026)
+
+This replaces the first limits (10 sessions an hour per network, and one counter for the changes of all guests). Those refused ordinary visitors: an office shares one address, and one busy visitor used up everybody's changes.
+
+**[ASSUMPTION] Limits**
+
+| What is counted | Limit | Why |
+|---|---|---|
+| New sessions per network (IPv4 address or IPv6 /64) | 100 an hour | A class, an office or an event behind one address |
+| New sessions overall | 1,000 an hour and 3,000 a day | A session writes about 7 D1 rows, and removing it about 7 more. The Free plan allows 100,000 rows a day |
+| Changes per guest | 60 a minute and 600 in two hours | Far above what a person does by hand; stops a script |
+
+- **No counter for the changes of all guests.** Each guest has their own Durable Object, so guests cannot use up each other's allowance. The trade-off is that there is no exact cap on the changes of all guests together.
+- **What counts as a change.** A takeover, a release, a message or a case action that has passed every check and is about to be written. Reading, invalid or forbidden requests, repeated request ids and re-entering with a valid session cost nothing.
+- **All or nothing.** A refused session takes no place in either counter. A place is given back when the change or session did not happen.
+- **Why a Durable Object counts.** Cloudflare's rate-limit binding counts per location and is documented as approximate. If the limiter itself fails, the guest gets 503 and nothing is changed.
+- **Answers.** `GUEST_SESSION_LIMIT` and `GUEST_CHANGE_LIMIT` (429), `GUEST_LIMITER_UNAVAILABLE` and `DATABASE_BUSY` (503). Each has `Retry-After` and says what to do.
+- **Clean-up.** The cron deletes up to 50 guests per run whose session ended more than an hour ago and who never changed anything. A guest's first change writes the audit row `console.guest_active`; those guests are kept, because the timeline and audit refer to them.
+- **Separate limit.** Starting demo chats is still limited to 120 an hour for all visitors (`DEMO_BUSY`).
+
+### Database load (28 December 2026)
+
+A load test on Cloudflare showed that D1, not the limiter, refused work when many guests acted at once ("D1 DB is overloaded").
+
+- **Cause.** The metrics query read every message of the tenant once for every case: 1.6 million rows and 335 ms for one call at 502 cases. With the join order fixed it reads 17,583 rows in 21 ms. A test checks the query plan.
+- **Fewer calls.** Independent reads of a request travel in one D1 batch (`src/worker/db/read-retry.ts`).
+- **Reads are repeated** up to four times, after growing random pauses, when D1 is overloaded.
+- **Writes are repeated only where a second run changes nothing**, because a version, a lease, an unused request id or a new row id decides it. Any other write fails at once with `DATABASE_BUSY`. TMS writes are not affected: the executor's own rules still decide about them.
+- **Opt-out check.** Just before a TMS write the executor now asks for the opt-out and the takeover together, so that neither answer ages while it waits for the other.
+
+Results of the last two runs, on a separate Worker and database, from one computer:
+
+| Phase | Succeeded | p50 / p95 |
+|---|---|---|
+| 50 sessions at once | 100 of 100 | 0.9 / 1.1 s |
+| 50 guests, each a full workflow at once | 1,000 of 1,000 requests | 1.0 / 2.1 s |
+| 600 requests at once (400 reads, 200 changes) | 1,199 of 1,200 | 1.4 / 7.9 s |
+
+The one refusal was a booking (`DATABASE_BUSY`). About 600 requests at the same moment is therefore the edge of what one D1 database on this plan takes. No request below a limit got a 429.

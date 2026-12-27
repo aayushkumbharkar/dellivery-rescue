@@ -60,3 +60,26 @@ test("a visitor opens the demo console, works a case and signs out without affec
   await expect(other.getByText(/Demo guest \(ops_agent\)/)).toBeVisible();
   await second.close();
 });
+
+test("a limit is explained where it was met: for a new session, and for a change", async ({ page }) => {
+  const refuse = (code: string, message: string) => ({ status: 429, headers: { "retry-after": "40" }, json: { error: { code, message } } });
+  const session = "The limit for new demo sessions is reached. Open the demo console again in 40 seconds";
+  const change = "You have reached the limit for changes in this demo session. Nothing was changed; repeat it in 40 seconds. You can keep reading cases";
+  const started = await page.request.post("/api/demo/chats", { data: { reason: "CUSTOMER_NOT_REACHABLE", language: "en" } });
+  const { awb } = (await started.json()) as { awb: string };
+
+  await page.route("**/api/console/guest", (r) => r.fulfill(refuse("GUEST_SESSION_LIMIT", session)));
+  await page.goto("/console");
+  await page.getByRole("button", { name: "Open demo console" }).click();
+  await expect(page.getByText(session)).toBeVisible();
+
+  await page.unroute("**/api/console/guest");
+  await page.getByRole("button", { name: "Open demo console" }).click();
+  await page.getByRole("row", { name: new RegExp(awb) }).getByRole("button").click();
+  await page.route("**/takeover", (r) => r.fulfill(refuse("GUEST_CHANGE_LIMIT", change)));
+  await page.getByRole("button", { name: "Take over" }).click();
+  await expect(page.getByText(change)).toBeVisible();
+  await page.unroute("**/takeover");
+  await page.getByRole("button", { name: "Take over" }).click();
+  await expect(page.getByText("You have the conversation.")).toBeVisible();
+});

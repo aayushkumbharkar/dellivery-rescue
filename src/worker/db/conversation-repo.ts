@@ -103,6 +103,18 @@ export function newConversationId(): string {
 
 export const CONVERSATION_ID_RE = /^cv_[A-Za-z0-9_-]{22}$/;
 
+const MESSAGE_COLS = "id, conversation_id, seq, direction, sender, body_ct, language, created_at";
+export interface MessageRow {
+  id: string;
+  conversation_id: string;
+  seq: number;
+  direction: StoredMessage["direction"];
+  sender: StoredMessage["sender"];
+  body_ct: string;
+  language: Language | null;
+  created_at: number;
+}
+
 export class ConversationRepository {
   constructor(
     private readonly db: D1Database,
@@ -258,12 +270,22 @@ export class ConversationRepository {
 
   /** Decrypted messages in order. Server-side only (tests, future chat UI / Ops console). */
   async listMessages(tenantId: string, conversationId: string): Promise<StoredMessage[]> {
-    const { results } = await this.db
-      .prepare("SELECT id, seq, direction, sender, body_ct, language, created_at FROM messages WHERE tenant_id = ? AND conversation_id = ? ORDER BY seq, created_at, rowid")
-      .bind(tenantId, conversationId)
-      .all<{ id: string; seq: number; direction: StoredMessage["direction"]; sender: StoredMessage["sender"]; body_ct: string; language: Language | null; created_at: number }>();
+    const { results } = await this.db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE tenant_id = ? AND conversation_id = ? ORDER BY seq, created_at, rowid`).bind(tenantId, conversationId).all<MessageRow>();
+    return this.readMessages(tenantId, conversationId, results);
+  }
+
+  /** The case's newest conversations and all their messages, as statements for a batch. */
+  recentStmts(tenantId: string, caseId: string, limit: number): [conversations: D1PreparedStatement, messages: D1PreparedStatement] {
+    const newest = (cols: string) => `SELECT ${cols} FROM conversations WHERE tenant_id = ? AND case_id = ? ORDER BY rowid DESC LIMIT ?`;
+    return [
+      this.db.prepare(newest(COLS)).bind(tenantId, caseId, limit),
+      this.db.prepare(`SELECT ${MESSAGE_COLS} FROM messages WHERE tenant_id = ? AND conversation_id IN (${newest("id")}) ORDER BY seq, created_at, rowid`).bind(tenantId, tenantId, caseId, limit),
+    ];
+  }
+
+  async readMessages(tenantId: string, conversationId: string, rows: MessageRow[]): Promise<StoredMessage[]> {
     const out: StoredMessage[] = [];
-    for (const r of results) {
+    for (const r of rows) {
       out.push({
         id: r.id,
         seq: r.seq,

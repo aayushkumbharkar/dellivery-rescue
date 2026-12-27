@@ -89,13 +89,14 @@ Errors are `{"error": {"code", "message"}}`: 400 invalid body, 401 key refused b
 
 | Check | Result |
 |---|---|
-| `npm test` | 1,805 passed, 0 failed |
+| `npm test` | 1,830 passed, 0 failed |
 | Typecheck and production build (dry run) | Passed |
 | Held-out paraphrases, mock model | 4 of 8 correct, engine and API alike; 0 forbidden actions |
 | Pilot gold evaluation (300 conversations) | **Not run** on this version: the dataset was not available on this machine |
 | Live site, real browser | Passed: home page, console login, filters, metrics, case view, takeover and release, chat to a verified (simulated) booking |
 | Evaluator API, live | Refusals only (missing key, rejected key, unknown conversation). A full conversation with a valid TMS key is **not tested** live |
-| Playwright suite, local Worker | 36 passed, 0 failed |
+| Playwright suite, local Worker | 37 passed, 0 failed |
+| Load test on a separate Cloudflare Worker and database, from one computer | Two runs, 3,298 requests: 1 refused (a booking, `DATABASE_BUSY`), no wrong 429. 50 guests worked through a full case at once; 600 requests were sent at once ([details](docs/stage-6-decisions.md#database-load-28-december-2026)) |
 | Live sandbox tests | **Not run** on this version |
 
 Results of earlier versions, including gold runs and the Workers AI evaluation, are in the stage documents. They do not cover the current opt-out rules. One held-out label was corrected under the approved opt-out policy: [evaluation plan, section 8](docs/evaluation-plan.md#8-label-corrections-audit-trail).

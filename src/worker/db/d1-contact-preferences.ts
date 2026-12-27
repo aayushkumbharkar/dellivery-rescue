@@ -57,21 +57,31 @@ export class D1ContactPreferences {
 
   /** What stands now for this contact or shipment. */
   async current(q: SuppressionLookup, now: number): Promise<CurrentPreferences> {
-    const { results } = await this.db
-      .prepare(`SELECT p.kind AS kind, p.code AS code, p.until_at AS until_at FROM contact_preferences p WHERE ${MATCH} AND (p.until_at IS NULL OR p.until_at > ?5) ORDER BY p.set_at`)
-      .bind(q.tenantId, q.brandId, q.contactHmac || "-", q.shipmentId, now)
-      .all<{ kind: ContactPreference["kind"]; code: string; until_at: number | null }>();
-    const of = (kind: ContactPreference["kind"]) => results.filter((x) => x.kind === kind);
-    /** The last to end; null when one of them has no end. */
-    const end = (rows: typeof results) => (rows.length === 0 || rows.some((x) => x.until_at === null) ? null : Math.max(...rows.map((x) => x.until_at!)));
-    const [calls, holds] = [of("no_call"), of("hold")];
-    return {
-      noCalls: calls.length > 0,
-      noCallsUntil: end(calls),
-      held: holds.length > 0,
-      holdUntil: end(holds),
-      noChannels: [...new Set(of("no_channel").map((x) => x.code as Channel))],
-      frequency: (of("frequency").at(-1)?.code as Frequency | undefined) ?? null,
-    };
+    return readPreferences((await this.currentStmt(q, now).all<PreferenceRow>()).results);
   }
+  currentStmt(q: SuppressionLookup, now: number): D1PreparedStatement {
+    return this.db
+      .prepare(`SELECT p.kind AS kind, p.code AS code, p.until_at AS until_at FROM contact_preferences p WHERE ${MATCH} AND (p.until_at IS NULL OR p.until_at > ?5) ORDER BY p.set_at`)
+      .bind(q.tenantId, q.brandId, q.contactHmac || "-", q.shipmentId, now);
+  }
+}
+
+export interface PreferenceRow {
+  kind: ContactPreference["kind"];
+  code: string;
+  until_at: number | null;
+}
+export function readPreferences(results: PreferenceRow[]): CurrentPreferences {
+  const of = (kind: ContactPreference["kind"]) => results.filter((x) => x.kind === kind);
+  /** The last to end; null when one of them has no end. */
+  const end = (rows: typeof results) => (rows.length === 0 || rows.some((x) => x.until_at === null) ? null : Math.max(...rows.map((x) => x.until_at!)));
+  const [calls, holds] = [of("no_call"), of("hold")];
+  return {
+    noCalls: calls.length > 0,
+    noCallsUntil: end(calls),
+    held: holds.length > 0,
+    holdUntil: end(holds),
+    noChannels: [...new Set(of("no_channel").map((x) => x.code as Channel))],
+    frequency: (of("frequency").at(-1)?.code as Frequency | undefined) ?? null,
+  };
 }

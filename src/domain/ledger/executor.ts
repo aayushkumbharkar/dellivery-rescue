@@ -391,8 +391,9 @@ export class ActionExecutor {
     const beforeSend = async () => {
       await this.put(action, { leaseUntil: lease() }); // throws if the claim is no longer ours
       if (actionType === "opt_out") return null;
-      if (await optedOut()) return "OPTED_OUT";
-      const refused = await this.refuseWrite();
+      // Asked together, so that neither answer ages while the other is waited for.
+      const [out, refused] = await Promise.all([optedOut(), this.refuseWrite()]);
+      if (out) return "OPTED_OUT";
       if (refused) return refused;
       return this.clock.now() - readAt > SNAPSHOT_MAX_AGE_MS || this.badDate(action, body) ? "SNAPSHOT_STALE" : null;
     };

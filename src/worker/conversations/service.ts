@@ -28,7 +28,8 @@ import { CloudflareWorkersAIProvider, WORKERS_AI_DEFAULT_MODEL, type AiBinding }
 import { addressFieldsFor } from "../chat/view";
 import { ADDRESS_FIELDS, type ChatAddressRequest } from "../../shared/contracts/chat";
 import { D1ContactPreferences, HELD_SQL } from "../db/d1-contact-preferences";
-import { releaseTarget, SETTLED_SQL, SHIPMENT_RTO_SQL, SUPPRESSED_SQL, TAKEABLE_SQL, takeoverBlocker } from "../console/takeover-rules";
+import { releaseTarget, SETTLED_SQL, SHIPMENT_RTO_SQL, SUPPRESSED_SQL, TAKEABLE_SQL, takeoverCheck } from "../console/takeover-rules";
+import { safeToRepeat } from "../db/read-retry";
 import { sanitizeDetail } from "../db/timeline";
 import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
 import { normalizeReasonCode } from "../../domain/cases/reason";
@@ -1405,17 +1406,29 @@ export async function takeoverConversation(env: AppEnv, deps: ServiceDeps, tenan
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
   const stub = actorFor(env, conversationId);
+  let repeated = false;
+  const holdActor = async () => {
+    await stub.takeover(operatorId); // invalidates any in-flight agent turn's reply
+    await stub.cancelTimer();
+    // A release that ran between the two writes must not leave the actor held.
+    const after = await repo.get(tenantId, conversationId);
+    if (after?.takeover_operator_id !== operatorId) await stub.release(operatorId);
+    return true;
+  };
   // Optimistic: retried only if a turn or timer moved the row between the read and the update.
   for (let attempt = 0; attempt < 3; attempt++) {
-    const conv = await repo.get(tenantId, conversationId);
-    if (!conv || (await takeoverBlocker(env.DB, conv, operatorId))) return false;
-    if (conv.state === "human_takeover") return true; // already held by this operator
+    const { conv, blocked } = await takeoverCheck(env.DB, repo, tenantId, conversationId, operatorId);
+    if (!conv || blocked) return false;
+    if (conv.state === "human_takeover") {
+      if (!repeated) return true; // already held by this operator
+      return holdActor(); // stored by a try that D1 answered with an error
+    }
     // Every statement of the batch (one transaction) carries the same condition; the head runs last.
     const where = `tenant_id = ? AND id = ? AND version = ? AND ${TAKEABLE_SQL}`;
     const at = [tenantId, conversationId, conv.version];
     // The D1 head comes first: it decides which operator wins, and bumping lease_fence (and version) and
     // clearing the owner makes any in-flight turn or timer commit fail its fenced head.
-    const res = await env.DB.batch([
+    const stmts = [
       env.DB.prepare(`UPDATE reminder_jobs SET status = 'cancelled', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled' AND EXISTS (SELECT 1 FROM conversations WHERE ${where})`).bind(now, tenantId, conversationId, ...at),
       env.DB.prepare(
         `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
@@ -1427,14 +1440,10 @@ export async function takeoverConversation(env: AppEnv, deps: ServiceDeps, tenan
            lease_owner = NULL, lease_expires_at = NULL, lease_fence = lease_fence + 1
          WHERE ${where}`,
       ).bind(operatorId, now, now, ...at),
-    ]);
+    ];
+    const res = await safeToRepeat(() => env.DB.batch(stmts), () => (repeated = true)); // the version admits it once
     if ((res[2]?.meta.changes ?? 0) === 0) continue;
-    await stub.takeover(operatorId); // invalidates any in-flight agent turn's reply
-    await stub.cancelTimer();
-    // A release that ran between the two writes must not leave the actor held.
-    const after = await repo.get(tenantId, conversationId);
-    if (after?.takeover_operator_id !== operatorId) await stub.release(operatorId);
-    return true;
+    return holdActor();
   }
   return false;
 }
@@ -1446,13 +1455,12 @@ export async function takeoverConversation(env: AppEnv, deps: ServiceDeps, tenan
 export async function releaseConversation(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string): Promise<boolean> {
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
-  const conv = await repo.get(tenantId, conversationId);
+  const [conv, target] = await Promise.all([repo.get(tenantId, conversationId), releaseTarget(env.DB, { tenant_id: tenantId, id: conversationId })]);
   if (!conv || conv.state !== "human_takeover" || conv.takeover_operator_id !== operatorId) return false;
-  const target = await releaseTarget(env.DB, conv);
   await deps.beforeCommit?.(conversationId);
   const where = "tenant_id = ? AND id = ? AND version = ? AND state = 'human_takeover' AND takeover_operator_id = ?";
   const at = [tenantId, conversationId, conv.version, operatorId];
-  const res = await env.DB.batch([
+  const stmts = [
     env.DB.prepare(
       `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
        SELECT ?, ?, ?, ?, 'takeover_released', 'operator', ?, ? WHERE EXISTS (SELECT 1 FROM conversations WHERE ${where})`,
@@ -1464,8 +1472,14 @@ export async function releaseConversation(env: AppEnv, deps: ServiceDeps, tenant
          takeover_operator_id = NULL, takeover_prior_state = NULL, version = version + 1, updated_at = ?
        WHERE ${where}`,
     ).bind(target.state, target.code, now, ...at),
-  ]);
-  if ((res[1]?.meta.changes ?? 0) === 0) return false;
+  ];
+  let repeated = false;
+  const res = await safeToRepeat(() => env.DB.batch(stmts), () => (repeated = true)); // the version admits it once
+  if ((res[1]?.meta.changes ?? 0) === 0) {
+    // After an error an earlier try may have released it: only the row can tell.
+    const after = repeated ? await repo.get(tenantId, conversationId) : conv;
+    if (after?.takeover_operator_id === operatorId) return false;
+  }
   // D1 has released. The actor is retried once; if it still fails, the next turn frees it.
   const stub = actorFor(env, conversationId);
   await stub

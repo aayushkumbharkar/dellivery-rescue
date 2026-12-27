@@ -3,60 +3,22 @@ import { env } from "cloudflare:workers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEMO_TENANT_ID, DEMO_TMS_KEY } from "../../src/worker/config/tenants";
 import { provisionOperator, signSession, SESSION_COOKIE } from "../../src/worker/console/auth";
-import { GUEST_LIMITS, sweepGuestTakeovers } from "../../src/worker/console/guest";
+import { purgeUnusedGuests, sweepGuestTakeovers } from "../../src/worker/console/guest";
+import { GUEST_LIMITS } from "../../src/worker/console/guest-limits";
 import { GUEST_TTL_MS } from "../../src/worker/console/guest-rules";
 import { CredentialTenantConflictError } from "../../src/worker/db/tms-credential-store";
 import type { AppEnv } from "../../src/worker/env";
-import { createApp } from "../../src/worker/index";
 import { runScheduled } from "../../src/worker/jobs/scheduled";
 import { credentialStore, ensureTenant } from "../../src/worker/tms/client-factory";
 import { encryptField, tmsKeyFingerprint } from "../../src/domain/privacy/crypto";
 import { consoleRig } from "./support/console-rig";
+import { app, book, caller, clear, clock, conv, cookieOf, demoCase, e, enter, fill, guest, logs, newIp, overwrite, time, used } from "./support/guest-rig";
 
-const e = { ...(env as unknown as AppEnv), DEMO_ENABLED: "true" };
 const off = { ...e, DEMO_ENABLED: "false" };
-let offset = 0;
-const clock = { now: () => Date.now() + offset };
-const logs: string[] = [];
-const app = createApp({ armTimers: false, clock, logSink: (l) => logs.push(l) });
-
-let ipSerial = 0;
-const newIp = () => `198.51.${Math.floor(++ipSerial / 250)}.${(ipSerial % 250) + 1}`;
-const enter = (o: { ip?: string; body?: unknown; headers?: Record<string, string>; cookie?: string; e?: AppEnv } = {}) =>
-  app.request(
-    "/api/console/guest",
-    { method: "POST", headers: { "content-type": "application/json", "cf-connecting-ip": o.ip ?? newIp(), ...(o.cookie ? { cookie: o.cookie } : {}), ...o.headers }, body: JSON.stringify(o.body ?? {}) },
-    o.e ?? e,
-  );
-const cookieOf = (res: Response) => (res.headers.get("set-cookie") ?? "").split(";")[0]!;
-const caller = (cookie: string) => async (method: string, path: string, body?: unknown, on: AppEnv = e, headers: Record<string, string> = {}) => {
-  const res = await app.request(`/api/console${path}`, { method, headers: { cookie, "content-type": "application/json", ...headers }, ...(method === "GET" ? {} : { body: JSON.stringify(body ?? {}) }) }, on);
-  return { status: res.status, retryAfter: res.headers.get("retry-after"), body: (await res.json()) as any };
-};
-async function guest() {
-  const res = await enter();
-  expect(res.status).toBe(200);
-  const body = (await res.json()) as { operator: { id: string } };
-  const cookie = cookieOf(res);
-  return { id: body.operator.id, cookie, call: caller(cookie) };
-}
-async function demoCase(reason = "CUSTOMER_NOT_REACHABLE") {
-  const res = await app.request("/api/demo/chats", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ reason, language: "en" }) }, e);
-  expect(res.status).toBe(201);
-  const { awb } = (await res.json()) as { awb: string };
-  return (await env.DB.prepare("SELECT v.id, v.case_id AS caseId, s.awb FROM conversations v JOIN shipments s ON s.id = v.shipment_id WHERE s.awb = ?").bind(awb).first<{ id: string; caseId: string; awb: string }>())!;
-}
-const conv = (id: string) => env.DB.prepare("SELECT state, takeover_operator_id AS holder FROM conversations WHERE id = ?").bind(id).first<{ state: string; holder: string | null }>();
-/** A day the TMS accepts: tomorrow, or Monday when tomorrow is a Sunday. */
-const bookable = () => {
-  const day = (n: number) => new Date(Date.now() + 19_800_000 + n * 86_400_000);
-  return day(day(1).getUTCDay() === 0 ? 2 : 1).toISOString().slice(0, 10);
-};
-const book = () => ({ requestId: crypto.randomUUID(), action: { type: "reattempt", date: bookable(), slot: "evening" } });
 
 const network = vi.fn(() => Promise.reject(new Error("no network in the demo")));
 beforeEach(() => {
-  offset = 0;
+  time.offset = 0;
   network.mockClear();
   vi.stubGlobal("fetch", network);
 });
@@ -86,9 +48,9 @@ describe("guest session", () => {
   it("ends after two hours, even with a session token that claims to last longer", async () => {
     const g = await guest();
     const long = await signSession(e.OPERATOR_SESSION_SECRET!, { userId: g.id, tenantId: DEMO_TENANT_ID, epoch: 0, expiresAt: Date.now() + 100 * GUEST_TTL_MS });
-    offset = GUEST_TTL_MS - 60_000;
+    time.offset = GUEST_TTL_MS - 60_000;
     expect((await g.call("GET", "/me")).status).toBe(200);
-    offset = GUEST_TTL_MS + 1_000;
+    time.offset = GUEST_TTL_MS + 1_000;
     expect((await g.call("GET", "/me")).status).toBe(401);
     expect((await caller(`${SESSION_COOKIE}=${long}`)("GET", "/me")).status).toBe(401);
   });
@@ -168,7 +130,7 @@ describe("guest session", () => {
     // Real operators have no guest action limit.
     const res = await app.request("/api/console/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ accessKey: op.accessKey }) }, e);
     const call = caller(cookieOf(res));
-    for (let i = 0; i < GUEST_LIMITS.actionsPerGuest.limit + 2; i++) expect((await call("POST", "/conversations/none/takeover")).status).toBe(404);
+    for (let i = 0; i < GUEST_LIMITS.changesPerGuest[0]!.limit + 2; i++) expect((await call("POST", "/conversations/none/takeover")).status).toBe(404);
   });
 });
 
@@ -244,60 +206,189 @@ describe("guest isolation", () => {
 });
 
 describe("guest rate limits", () => {
-  it("limits sessions per address, exactly, also when they arrive together", async () => {
+  const perNetwork = GUEST_LIMITS.sessionsPerNetwork[0]!;
+  const perMinute = GUEST_LIMITS.changesPerGuest[0]!;
+
+  it("refuses a network's sessions beyond the limit with an accurate Retry-After", async () => {
     const ip = newIp();
-    const { limit } = GUEST_LIMITS.sessionsPerNetwork;
-    const got = await Promise.all(Array.from({ length: limit + 4 }, () => enter({ ip })));
-    expect(got.filter((x) => x.status === 200)).toHaveLength(limit);
+    const got = await Promise.all(Array.from({ length: perNetwork.limit + 5 }, () => enter({ ip })));
+    expect(got.filter((x) => x.status === 200)).toHaveLength(perNetwork.limit);
     const refused = got.filter((x) => x.status === 429);
-    expect(refused).toHaveLength(4);
-    expect(Number(refused[0]!.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(refused).toHaveLength(5);
     expect(refused[0]!.headers.get("set-cookie")).toBeNull();
-    expect((await enter()).status).toBe(200); // another address
-    offset = GUEST_LIMITS.sessionsPerNetwork.windowMs + 1_000;
+    const wait = Number(refused[0]!.headers.get("retry-after"));
+    expect(wait).toBeGreaterThan(3_500);
+    expect(wait).toBeLessThanOrEqual(3_600);
+    expect(await refused[0]!.json()).toEqual({ error: { code: "GUEST_SESSION_LIMIT", message: expect.stringMatching(/new demo sessions.*60 minutes/) } });
+    expect((await enter()).status).toBe(200); // another network
+    time.offset = (wait - 60) * 1_000;
+    expect((await enter({ ip })).status).toBe(429);
+    time.offset = (wait + 1) * 1_000;
     expect((await enter({ ip })).status).toBe(200);
   });
 
-  it("counts an IPv6 /64 as one visitor", async () => {
-    const { limit } = GUEST_LIMITS.sessionsPerNetwork;
-    for (let i = 0; i < limit; i++) expect((await enter({ ip: `2001:db8:5:6::${i + 1}` })).status).toBe(200);
+  it("counts an IPv6 /64 as one network", async () => {
+    for (let i = 0; i < perNetwork.limit; i += 20) await Promise.all(Array.from({ length: 20 }, (_, k) => enter({ ip: `2001:db8:5:6::${(i + k + 1).toString(16)}` })));
     expect((await enter({ ip: "2001:0db8:0005:0006:ffff:1:2:3" })).status).toBe(429);
     expect((await enter({ ip: "2001:db8:5:7::1" })).status).toBe(200);
   });
 
-  it("limits sessions overall", async () => {
-    const ns = e.GUEST_LIMITER!;
-    const { limit, windowMs } = GUEST_LIMITS.sessionsOverall;
-    offset = 40 * 3_600_000; // a window of its own
-    const all = ns.get(ns.idFromName("sessions:all"));
-    for (let i = 0; i < limit; i++) await all.take(limit, windowMs, clock.now());
-    expect((await enter()).status).toBe(429);
-    offset = 0;
-    await all.reset();
+  it("an overall refusal gives the network its place back, and a network refusal takes no overall place", async () => {
+    const before = clock.now();
+    for (const rule of GUEST_LIMITS.sessionsOverall) {
+      await fill("sessions:all", rule, before);
+      const ids = new Set<string>();
+      const spy = { ...e, GUEST_LIMITER: { idFromName: (n: string) => (ids.add(n), e.GUEST_LIMITER!.idFromName(n)), get: (id: DurableObjectId) => e.GUEST_LIMITER!.get(id) } } as unknown as typeof e;
+      const res = await enter({ e: spy });
+      expect(res.status).toBe(429);
+      expect(Math.abs(Number(res.headers.get("retry-after")) - rule.windowMs / 1_000)).toBeLessThan(30);
+      const mine = [...ids].find((n) => n !== "sessions:all")!;
+      expect(await used(mine)).toBe(0);
+      await clear("sessions:all");
+      await fill(mine, perNetwork);
+    }
+    expect(await used("sessions:all")).toBe(0);
   });
 
-  it("limits a guest's changes, not their reading or sign-out, and not other guests", async () => {
+  it("a network at its limit costs nothing overall", async () => {
+    const ip = newIp();
+    await Promise.all(Array.from({ length: perNetwork.limit }, () => enter({ ip })));
+    const all = await used("sessions:all");
+    for (let i = 0; i < 5; i++) expect((await enter({ ip })).status).toBe(429);
+    expect(await used("sessions:all")).toBe(all);
+  });
+
+  it("gives both places back when the guest cannot be created", async () => {
+    const all = await used("sessions:all");
+    const DB = { prepare: (q: string) => e.DB.prepare(q), batch: () => Promise.reject(new Error("D1 down")) } as unknown as D1Database;
+    const res = await enter({ e: { ...e, DB } });
+    expect(res.status).toBe(500);
+    expect(((await res.json()) as any).error.code).toBe("INTERNAL");
+    expect(await used("sessions:all")).toBe(all);
+  });
+
+  it("limits one guest's changes per minute and per session, not their reading, sign-out or other guests", async () => {
     const [a, b] = [await guest(), await guest()];
-    const { limit } = GUEST_LIMITS.actionsPerGuest;
-    const got = await Promise.all(Array.from({ length: limit + 3 }, () => a.call("POST", "/conversations/none/takeover")));
-    expect(got.filter((x) => x.status === 404)).toHaveLength(limit);
-    const refused = got.filter((x) => x.status === 429);
-    expect(refused).toHaveLength(3);
-    expect(refused[0]!.body.error.code).toBe("RATE_LIMITED");
-    expect(Number(refused[0]!.retryAfter)).toBeGreaterThan(0);
+    const c = await demoCase();
+    for (let i = 0; i < perMinute.limit; i++) expect((await a.call("POST", `/conversations/${c.id}/${i % 2 ? "release" : "takeover"}`)).status, `change ${i + 1}`).toBe(200);
+    const no = await a.call("POST", `/conversations/${c.id}/takeover`);
+    expect(no.status).toBe(429);
+    expect(no.body.error).toEqual({ code: "GUEST_CHANGE_LIMIT", message: expect.stringMatching(/limit for changes.*Nothing was changed.*seconds?\. You can keep reading/) });
+    expect(Number(no.retryAfter)).toBeGreaterThan(0);
+    expect(Number(no.retryAfter)).toBeLessThanOrEqual(60);
+    expect(JSON.stringify(no.body)).not.toContain(a.id);
+    expect((await conv(c.id))!.holder).toBeNull();
     expect((await a.call("GET", "/cases")).status).toBe(200);
-    expect((await b.call("POST", "/conversations/none/takeover")).status).toBe(404);
+    expect((await b.call("POST", `/conversations/${c.id}/takeover`)).status).toBe(200);
+    expect((await b.call("POST", `/conversations/${c.id}/release`)).status).toBe(200);
+    time.offset = (Number(no.retryAfter) + 1) * 1_000;
+    expect((await a.call("POST", `/conversations/${c.id}/takeover`)).status).toBe(200);
+    await fill(`changes:${a.id}`, GUEST_LIMITS.changesPerGuest[1]!, clock.now() - 10 * 60_000);
+    const spent = await a.call("POST", `/conversations/${c.id}/release`);
+    expect(spent.status).toBe(429);
+    expect(Math.abs(Number(spent.retryAfter) - 110 * 60)).toBeLessThan(30);
     expect((await a.call("POST", "/logout")).status).toBe(200);
   });
 
-  it("limits the changes of all guests together", async () => {
-    const g = await guest();
+  it("charges only a change that is about to be written", async () => {
+    const [a, b] = [await guest(), await guest()];
+    const [mine, theirs] = [await demoCase(), await demoCase()];
+    const places = () => used(`changes:${a.id}`);
+    await b.call("POST", `/conversations/${theirs.id}/takeover`);
+    const r = await consoleRig();
+    const other = await r.opened();
+    const id = () => crypto.randomUUID();
+    for (const [path, body, status] of [
+      [`/cases/${mine.caseId}/reveal`, { reason: "quality_review" }, 403],
+      [`/cases/${mine.caseId}/chat`, {}, 403],
+      [`/conversations/${mine.id}/link`, {}, 403],
+      [`/cases/${mine.caseId}/actions`, { requestId: "x" }, 400],
+      [`/cases/${mine.caseId}/actions`, { requestId: id(), action: { type: "rto", reason: "not_wanted" } }, 400],
+      [`/cases/${mine.caseId}/actions`, book(), 409], // not taken over
+      [`/cases/${theirs.caseId}/actions`, book(), 409],
+      [`/cases/${other.caseId}/actions`, book(), 404],
+      [`/conversations/${mine.id}/messages`, { requestId: id(), text: "" }, 400],
+      [`/conversations/${mine.id}/messages`, { requestId: id(), text: "hello" }, 409],
+      [`/conversations/${mine.id}/release`, {}, 409],
+      [`/conversations/${theirs.id}/takeover`, {}, 409],
+      [`/conversations/${other.id}/takeover`, {}, 404],
+      ["/nope", {}, 404],
+    ] as const) expect((await a.call("POST", path, body)).status, path).toBe(status);
+    for (const p of ["/me", "/cases", "/brands", "/metrics", `/cases/${mine.caseId}`]) await a.call("GET", p);
+    expect((await caller("dr_ops=forged.token")("POST", `/conversations/${mine.id}/takeover`)).status).toBe(401);
+    expect(await places()).toBe(0);
+
+    expect((await a.call("POST", `/conversations/${mine.id}/takeover`)).status).toBe(200);
+    expect((await a.call("POST", `/conversations/${mine.id}/takeover`)).status).toBe(200); // already theirs
+    expect(await places()).toBe(1);
+    expect((await a.call("POST", `/conversations/${mine.id}/messages`, { requestId: id(), text: "You will get a full refund" })).status).toBe(422);
+    expect((await a.call("POST", `/cases/${mine.caseId}/actions`, { requestId: id(), action: { type: "address_update", line1: "1 Test Road", landmark: "Park", city: "Pune", pincode: "012345" } })).status).toBe(422);
+    expect(await places()).toBe(1);
+    const same = { requestId: id(), text: "We will come tomorrow." };
+    const twins = await Promise.all([a.call("POST", `/conversations/${mine.id}/messages`, same), a.call("POST", `/conversations/${mine.id}/messages`, same)]);
+    expect(twins.map((t) => t.status)).toEqual([200, 200]);
+    expect((await a.call("POST", `/conversations/${mine.id}/messages`, same)).status).toBe(200); // replayed
+    expect(await places()).toBe(2);
+  });
+
+  it("a limiter that fails refuses changes and new guests with its own code; permissions still decide first", async () => {
+    const [a, c] = [await guest(), await demoCase()];
+    const other = await (await consoleRig()).opened();
+    await overwrite(`changes:${a.id}`, { keepMs: 1, places: 5 }); // a real storage fault: the object throws
+    const no = await a.call("POST", `/conversations/${c.id}/takeover`);
+    expect(no).toMatchObject({ status: 503, retryAfter: "5", body: { error: { code: "GUEST_LIMITER_UNAVAILABLE", message: expect.stringContaining("nothing was changed") } } });
+    expect((await conv(c.id))!.holder).toBeNull();
+    expect((await a.call("POST", `/cases/${c.caseId}/reveal`, { reason: "quality_review" })).status).toBe(403);
+    expect((await a.call("POST", `/conversations/${other.id}/takeover`)).status).toBe(404);
+    expect((await a.call("GET", `/cases/${other.caseId}`)).status).toBe(404);
+    expect((await a.call("GET", "/cases")).status).toBe(200);
+    await overwrite("sessions:all", { keepMs: 1, places: 5 });
+    const res = await enter();
+    expect(res.status).toBe(503);
+    expect(res.headers.get("set-cookie")).toBeNull();
+    expect(((await res.json()) as any).error.code).toBe("GUEST_LIMITER_UNAVAILABLE");
+    await clear("sessions:all");
+    expect((await a.call("POST", "/logout")).status).toBe(200);
+  });
+
+  it("a lost answer is repeated without counting twice", async () => {
+    const [a, c] = [await guest(), await demoCase()];
+    let dropped = 0;
     const ns = e.GUEST_LIMITER!;
-    const { limit, windowMs } = GUEST_LIMITS.actionsOverall;
-    const all = ns.get(ns.idFromName("actions:all"));
-    for (let i = 0; i < limit; i++) await all.take(limit, windowMs, clock.now());
-    expect((await g.call("POST", "/conversations/none/takeover")).status).toBe(429);
-    await all.reset();
+    const flaky = {
+      idFromName: (n: string) => ns.idFromName(n),
+      get: (id: DurableObjectId) => ({
+        take: async (...x: [string, any, number]) => {
+          const answer = await ns.get(id).take(...x);
+          if (dropped++ === 0) throw new Error("connection lost");
+          return answer;
+        },
+      }),
+    };
+    expect((await a.call("POST", `/conversations/${c.id}/takeover`, {}, { ...e, GUEST_LIMITER: flaky } as unknown as typeof e)).status).toBe(200);
+    expect(dropped).toBe(2);
+    expect(await used(`changes:${a.id}`)).toBe(1);
+  });
+});
+
+describe("guest records", () => {
+  it("deletes expired guests who changed nothing, and keeps everyone else", async () => {
+    const idle = await Promise.all(Array.from({ length: 60 }, () => guest()));
+    const [worked, holding, c, d] = [await guest(), await guest(), await demoCase(), await demoCase()];
+    await worked.call("POST", `/conversations/${c.id}/takeover`);
+    await worked.call("POST", `/conversations/${c.id}/release`);
+    await holding.call("POST", `/conversations/${d.id}/takeover`);
+    const exists = async (id: string) => !!(await env.DB.prepare("SELECT 1 FROM users u JOIN operator_credentials c ON c.user_id = u.id WHERE u.id = ?").bind(id).first());
+    expect(await purgeUnusedGuests(e, clock.now() + GUEST_TTL_MS)).toBe(0); // expired only now: not yet
+    time.offset = 3.5 * 60 * 60_000;
+    const fresh = await guest();
+    while ((await purgeUnusedGuests(e, clock.now())) > 0);
+    for (const g of idle) expect(await exists(g.id)).toBe(false);
+    for (const g of [worked, holding, fresh]) expect(await exists(g.id)).toBe(true);
+    const real = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE substr(id, 1, 4) <> 'gst_'").first<{ n: number }>();
+    expect(real!.n).toBeGreaterThan(0);
+    expect((await fresh.call("GET", "/me")).status).toBe(200);
+    expect((await idle[0]!.call("GET", "/me")).status).toBe(401);
   });
 });
 
@@ -307,7 +398,7 @@ describe("guest takeovers", () => {
     const [a, b] = [await guest(), await guest()];
     expect((await a.call("POST", `/conversations/${c.id}/takeover`)).status).toBe(200);
     expect((await b.call("POST", `/conversations/${c.id}/takeover`)).body.error.code).toBe("HELD_BY_ANOTHER_OPERATOR");
-    offset = GUEST_TTL_MS + 5_000;
+    time.offset = GUEST_TTL_MS + 5_000;
     const late = await guest();
     // `late` was created at the shifted time; `a` and `b` have expired.
     expect((await late.call("POST", `/conversations/${c.id}/takeover`)).status).toBe(200);
@@ -361,6 +452,8 @@ describe("guest takeovers", () => {
     const a = await guest();
     await a.call("POST", `/conversations/${c.id}/takeover`);
     await a.call("POST", "/logout");
+    // Reminders of the other tests' synthetic tenants would fire here and call their own fake TMS.
+    await env.DB.prepare("UPDATE reminder_jobs SET status = 'cancelled' WHERE tenant_id <> ? AND status = 'scheduled'").bind(DEMO_TENANT_ID).run();
     const run = 5 * 60_000;
     const at = Math.floor(Date.now() / (3 * run)) * 3 * run;
     for (let i = 0; i < 6 && (await conv(c.id))!.holder; i++) await runScheduled(e, { now: () => at + (i % 2) * run }, {});

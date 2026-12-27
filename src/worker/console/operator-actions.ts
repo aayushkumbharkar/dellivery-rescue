@@ -20,11 +20,13 @@ import { consentTarget, type ConsentTarget } from "../db/consent-target";
 import { ConversationRepository } from "../db/conversation-repo";
 import { D1ActionLedger } from "../db/d1-action-ledger";
 import { D1SuppressionStore } from "../db/d1-suppression-store";
+import { safeToRepeat } from "../db/read-retry";
 import { outcomeNotRecorded, timelineStmt } from "../db/timeline";
 import { verifiedShipmentSync, type ServiceDeps } from "../conversations/service";
 import { isBase64Key32, type AppEnv } from "../env";
 import { credentialStore, tmsClientForKey } from "../tms/client-factory";
 import type { Operator } from "./auth";
+import type { Admit } from "./guest-limits";
 
 const RTO_REASONS = { not_ordered: "Customer says not ordered", not_wanted: "Customer no longer wants the order", unreachable: "Customer unreachable after follow-up" } as const;
 
@@ -60,30 +62,33 @@ const payloadOf = (a: OperatorAction): Record<string, unknown> => {
   }
 };
 
-export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operator, caseId: string, action: OperatorAction, requestId: string): Promise<ActionResponse> {
+export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operator, caseId: string, action: OperatorAction, requestId: string, admit?: Admit): Promise<ActionResponse> {
   const fail = (status: 404 | 409 | 422 | 503, code: string): ActionResponse => ({ ok: false, status, code });
   if (!isBase64Key32(env.DATA_ENCRYPTION_KEY)) return fail(503, "CONFIG_INVALID");
   const tenantId = op.tenantId;
   const requestedAt = deps.clock.now();
-  const c = await getCase(env.DB, tenantId, caseId);
+  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
+  // Reads that do not depend on each other go together, here and below: D1 answers one request at a time.
+  const [c, seen, conv] = await Promise.all([getCase(env.DB, tenantId, caseId), auditByRequest(env.DB, tenantId, ACTION, caseId, requestId), repo.latestForCase(tenantId, caseId)]);
   if (!c) return fail(404, "CASE_NOT_FOUND");
   // A repeated request id replays the stored outcome: same operator and same action only. The
   // fingerprint is keyed because an address is part of the action.
   const fingerprint = await hmacSha256Hex(env.IDENTITY_HMAC_KEY!, `console-request:v1|${tenantId}|${JSON.stringify(action)}`);
-  const seen = await auditByRequest(env.DB, tenantId, ACTION, caseId, requestId);
   if (seen) {
     const done = seen.actorId === op.id && seen.detail.fingerprint === fingerprint ? await auditByRequest(env.DB, tenantId, COMPLETED, caseId, requestId) : null;
     // No completion row: still running, or it failed part-way. Nothing is claimed either way.
     return done ? { ok: true, result: storedResult(done.detail) } : fail(409, "DUPLICATE_REQUEST");
   }
-  const repo = new ConversationRepository(env.DB, env.DATA_ENCRYPTION_KEY!);
-  const conv = await repo.latestForCase(tenantId, caseId);
   const isOptOut = action.type === "opt_out";
   const contactHmac = conv?.contact_hmac ?? c.phone_hmac ?? "";
   const suppression = new D1SuppressionStore(env.DB, deps.clock);
-  const suppressed = async () =>
-    (await suppression.isSuppressed({ tenantId, brandId: c.brand_id, contactHmac, shipmentId: c.shipment_id })) ||
-    (await new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!).localState(tenantId, c.shipment_id)).verifiedOptOut;
+  const suppressed = async () => {
+    const [stored, local] = await Promise.all([
+      suppression.isSuppressed({ tenantId, brandId: c.brand_id, contactHmac, shipmentId: c.shipment_id }),
+      new D1ActionLedger(env.DB, env.DATA_ENCRYPTION_KEY!).localState(tenantId, c.shipment_id),
+    ]);
+    return stored || local.verifiedOptOut;
+  };
 
   /** Also asked at the moment of sending: the chat may have been released or handed over since. */
   const heldElsewhere = async (): Promise<"TAKEOVER_REQUIRED" | "HELD_BY_ANOTHER_OPERATOR" | null> => {
@@ -94,12 +99,15 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
 
   if (!isOptOut) {
     // The write is on the shipment, so every case of it counts, not just the one on screen.
-    const newer = await env.DB.prepare("SELECT 1 AS hit FROM ndr_cases WHERE tenant_id = ? AND shipment_id = ? AND attempt_no > ? LIMIT 1").bind(tenantId, c.shipment_id, c.attempt_no).first();
+    const [newer, busy, optedOut, config] = await Promise.all([
+      env.DB.prepare("SELECT 1 AS hit FROM ndr_cases WHERE tenant_id = ? AND shipment_id = ? AND attempt_no > ? LIMIT 1").bind(tenantId, c.shipment_id, c.attempt_no).first(),
+      heldElsewhere(),
+      suppressed(),
+      loadActiveBrandConfig(env.DB, tenantId, c.brand_id),
+    ]);
     if (newer) return fail(409, "CASE_SUPERSEDED");
-    const busy = await heldElsewhere();
     if (busy) return fail(409, busy);
-    if (c.opted_out || conv?.state === "opted_out" || (await suppressed())) return fail(409, "OPTED_OUT");
-    const config = await loadActiveBrandConfig(env.DB, tenantId, c.brand_id);
+    if (c.opted_out || conv?.state === "opted_out" || optedOut) return fail(409, "OPTED_OUT");
     if (!config.enabledActions[action.type]) return fail(422, "ACTION_DISABLED");
   }
 
@@ -115,6 +123,9 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     if (!svc.value.valid || !svc.value.serviceable) return fail(422, "NOT_SERVICEABLE");
   }
 
+  // Every check above has passed; from here on the request writes.
+  const permit = await admit?.();
+
   // M6.4: an opt-out must hold even if everything after it fails, so it is stored before the request id
   // is used up (storing it twice is harmless).
   let target: ConsentTarget | null = null;
@@ -125,16 +136,27 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     } catch {
       target = null;
     }
-    if (!target) return fail(503, "OPT_OUT_NOT_RECORDED");
+    if (!target) {
+      await permit?.refund();
+      return fail(503, "OPT_OUT_NOT_RECORDED");
+    }
   }
 
   // Claim the request id: a double click or a retried request executes once.
-  const claim = await auditStmt(
+  const mine = crypto.randomUUID();
+  const claimStmt = auditStmt(
     env.DB,
-    { tenantId, actorId: op.id, action: ACTION, targetType: "case", targetId: caseId, detail: { request_id: requestId, action_type: action.type, fingerprint }, at: now },
+    { tenantId, actorId: op.id, action: ACTION, targetType: "case", targetId: caseId, detail: { request_id: requestId, action_type: action.type, fingerprint, claim: mine }, at: now },
     { sql: UNUSED_REQUEST_SQL, binds: [tenantId, ACTION, caseId, requestId] },
-  ).run();
-  if ((claim.meta.changes ?? 0) === 0) return fail(409, "DUPLICATE_REQUEST");
+  );
+  let repeated = false;
+  const claim = await safeToRepeat(() => claimStmt.run(), () => (repeated = true));
+  // After an error the row may be this request's own: it says whose it is.
+  const claimed = (claim.meta.changes ?? 0) > 0 || (repeated && (await auditByRequest(env.DB, tenantId, ACTION, caseId, requestId))?.detail.claim === mine);
+  if (!claimed) {
+    await permit?.refund(); // its twin is doing the work, and paid for it
+    return fail(409, "DUPLICATE_REQUEST");
+  }
 
   const tl = (eventType: Parameters<typeof timelineStmt>[1]["eventType"], detail: Record<string, string | boolean | null>, only?: SqlCondition) =>
     timelineStmt(env.DB, { tenantId, shipmentId: c.shipment_id, caseId, conversationId: conv?.id ?? null, eventType, actor: "operator", detail, at: deps.clock.now() }, only);
@@ -162,6 +184,7 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     createdBy: "operator",
     requestedAt,
   });
+  const once = { sql: UNUSED_REQUEST_SQL, binds: [tenantId, COMPLETED, caseId, requestId] };
   const completed = auditStmt(env.DB, {
     tenantId,
     actorId: op.id,
@@ -170,8 +193,8 @@ export async function operatorAction(env: AppEnv, deps: ServiceDeps, op: Operato
     targetId: caseId,
     detail: { request_id: requestId, action_type: result.actionType, outcome: result.outcome, code: result.code ?? null, action_id: result.actionId ?? null, reconciled: result.reconciled ?? false, unresolved: result.unresolved ?? false },
     at: deps.clock.now(),
-  });
-  await recordResult(env, deps, tenantId, c, action, result, tl, completed);
+  }, once);
+  await recordResult(env, deps, tenantId, c, action, result, tl, completed, once);
   return { ok: true, result };
 }
 
@@ -205,13 +228,14 @@ async function endLiveChats(env: AppEnv, deps: ServiceDeps, op: Operator, c: Cas
 }
 
 /** Timeline for the outcome and, only when VERIFIED, the local mirror of the shipment and case. */
-async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c: CaseDetailRow, action: OperatorAction, r: ExecuteResult, tl: Tl, completed: D1PreparedStatement): Promise<void> {
+async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c: CaseDetailRow, action: OperatorAction, r: ExecuteResult, tl: Tl, completed: D1PreparedStatement, once: SqlCondition): Promise<void> {
   if (r.outcome === "noop") {
-    await completed.run();
+    await safeToRepeat(() => completed.run());
     return;
   }
   const now = deps.clock.now();
-  const stmts = [completed, tl(outcomeEvent(r), { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false }, r.actionId ? outcomeNotRecorded({ id: r.actionId, tenantId, shipmentId: c.shipment_id }, r.unresolved) : undefined)];
+  // `completed` comes after the timeline row, which may depend on it being absent. A second run changes nothing.
+  const stmts = [tl(outcomeEvent(r), { action_id: r.actionId ?? null, action_type: r.actionType, outcome: r.outcome, code: r.code ?? null, reconciled: r.reconciled ?? false }, r.actionId ? outcomeNotRecorded({ id: r.actionId, tenantId, shipmentId: c.shipment_id }, r.unresolved) : once), completed];
   const run = (sql: string, ...b: unknown[]) => stmts.push(env.DB.prepare(sql).bind(...b));
   if (r.outcome === "verified") {
     const ship = (set: string, ...b: unknown[]) => run(`UPDATE shipments SET ${set}, updated_at = ? WHERE tenant_id = ? AND id = ?`, ...b, now, tenantId, c.shipment_id);
@@ -230,5 +254,5 @@ async function recordResult(env: AppEnv, deps: ServiceDeps, tenantId: string, c:
   } else if (r.outcome === "needs_human_review" && action.type !== "opt_out") {
     run("UPDATE ndr_cases SET status = 'needs_ops_review', updated_at = ? WHERE tenant_id = ? AND id = ?", now, tenantId, c.id);
   }
-  await env.DB.batch(stmts);
+  await safeToRepeat(() => env.DB.batch(stmts));
 }

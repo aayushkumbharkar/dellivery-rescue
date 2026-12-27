@@ -13,6 +13,7 @@
  * payload_ct holds the canonical request body as AES-GCM ciphertext (it can
  * contain an address), with AAD bound to tenant + action id.
  */
+import { safeToRepeat } from "./read-retry";
 import { decryptField, encryptField } from "../../domain/privacy/crypto";
 import { IdempotencyConflictError } from "../../domain/ledger/idempotency";
 import {
@@ -116,6 +117,14 @@ export class D1ActionLedger implements ActionLedger {
     };
   }
 
+  /** The shipment's newest actions, as a statement for a batch; read its rows with `records`. */
+  recentStmt(tenantId: string, shipmentId: string, limit: number): D1PreparedStatement {
+    return this.db.prepare(`SELECT ${COLS} FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).bind(tenantId, shipmentId, limit);
+  }
+  records(rows: unknown[]): Promise<ActionRecord[]> {
+    return Promise.all((rows as Row[]).map((r) => this.toRecord(r)));
+  }
+
   async localState(tenantId: string, shipmentId: string, excludeActionId?: string): Promise<LocalShipmentState> {
     const ex = excludeActionId ?? "";
     const row = await this.db
@@ -169,15 +178,21 @@ export class D1ActionLedger implements ActionLedger {
     const id = newId();
     const payloadCt = await encryptField(this.dataKeyB64, JSON.stringify(a.payload), payloadAad(a.tenantId, id));
     try {
-      const row = await this.db
+      let repeated = false;
+      const insert = this.db
         .prepare(
           `INSERT INTO shipment_actions (id, tenant_id, shipment_id, case_id, awb, action_type, action_version, idempotency_key, payload_hash, payload_ct,
              status, attempts, created_by, created_at, requested_at, updated_at, lease_until)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)
            RETURNING ${COLS}`,
         )
-        .bind(id, a.tenantId, a.shipmentId, a.caseId, a.awb, a.actionType, a.actionVersion, a.idempotencyKey, a.payloadHash, payloadCt, a.createdBy, a.now, a.requestedAt ?? a.now, a.now, a.leaseUntil)
-        .first<Row>();
+        .bind(id, a.tenantId, a.shipmentId, a.caseId, a.awb, a.actionType, a.actionVersion, a.idempotencyKey, a.payloadHash, payloadCt, a.createdBy, a.now, a.requestedAt ?? a.now, a.now, a.leaseUntil);
+      // The id is new and random: after an error, a row with it can only be this one.
+      const mine = () => this.db.prepare(`SELECT ${COLS} FROM shipment_actions WHERE id = ?`).bind(id).first<Row>();
+      const row = await safeToRepeat(
+        async () => (repeated && (await mine())) || insert.first<Row>(),
+        () => (repeated = true),
+      );
       if (!row) throw new Error("insert returned no row");
       return await this.toRecord(row);
     } catch (e) {
@@ -241,11 +256,15 @@ export class D1ActionLedger implements ActionLedger {
       args.push(JSON.stringify(patch.appendAttempt));
     }
     try {
-      const row = await this.db
+      let repeated = false;
+      const change = this.db
         .prepare(`UPDATE shipment_actions SET ${sets.join(", ")} WHERE id = ?${patch.heldUntil === undefined ? "" : " AND lease_until IS ?"} RETURNING ${COLS}`)
-        .bind(...args, id, ...(patch.heldUntil === undefined ? [] : [patch.heldUntil]))
-        .first<Row>();
+        .bind(...args, id, ...(patch.heldUntil === undefined ? [] : [patch.heldUntil]));
+      // Repeated only under a lease: a change that was stored has moved the lease on, so it is not applied twice.
+      const row = await (patch.heldUntil === undefined ? change.first<Row>() : safeToRepeat(() => change.first<Row>(), () => (repeated = true)));
       if (!row) {
+        const now = repeated ? await this.db.prepare(`SELECT ${COLS} FROM shipment_actions WHERE id = ?`).bind(id).first<Row>() : null;
+        if (now && now.updated_at === patch.now && (patch.leaseUntil === undefined || now.lease_until === patch.leaseUntil) && (patch.status === undefined || now.status === patch.status)) return await this.toRecord(now);
         if (patch.heldUntil !== undefined && (await this.db.prepare("SELECT 1 AS hit FROM shipment_actions WHERE id = ?").bind(id).first())) throw new LedgerConstraintError("CLAIM_LOST");
         throw new Error("unknown action");
       }

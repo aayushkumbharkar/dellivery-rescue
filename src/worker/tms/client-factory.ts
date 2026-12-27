@@ -64,8 +64,12 @@ export class TenantConfigError extends Error {
  * refused, never silently reused.
  */
 export async function ensureTenant(db: D1Database, tenantId: string, kind: "production" | "evaluator", name: string, now: number, setting: string): Promise<void> {
-  await db.prepare("INSERT OR IGNORE INTO tenants (id, kind, name, created_at) VALUES (?, ?, ?, ?)").bind(tenantId, kind, name, now).run();
-  const row = await db.prepare("SELECT kind FROM tenants WHERE id = ?").bind(tenantId).first<{ kind: string }>();
+  const read = () => db.prepare("SELECT kind FROM tenants WHERE id = ?").bind(tenantId).first<{ kind: string }>();
+  let row = await read();
+  if (!row) {
+    await db.prepare("INSERT OR IGNORE INTO tenants (id, kind, name, created_at) VALUES (?, ?, ?, ?)").bind(tenantId, kind, name, now).run();
+    row = await read(); // a concurrent caller may have created it
+  }
   if (row?.kind !== kind) throw new TenantConfigError(setting);
 }
 

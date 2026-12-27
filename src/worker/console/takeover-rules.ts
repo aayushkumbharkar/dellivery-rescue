@@ -3,7 +3,7 @@
  * The conditions are SQL over the `conversations` row so they are decided inside the same atomic
  * statement as the change: a STOP, an RTO or a closing turn that commits first wins.
  */
-import type { ConversationRow } from "../db/conversation-repo";
+import type { ConversationRepository, ConversationRow } from "../db/conversation-repo";
 import { OPT_OUT_COVERS_SQL } from "../db/d1-suppression-store";
 
 export type TakeoverBlocker =
@@ -35,13 +35,25 @@ export const TAKEABLE_SQL = `state IN (${stateList}) AND (eligibility_code IS NU
 
 /** Why `conv` cannot be taken over by `operatorId`, or null when it can (or already is, by them). */
 export async function takeoverBlocker(db: D1Database, conv: ConversationRow | null, operatorId: string): Promise<TakeoverBlocker | null> {
+  return blockerOf(conv, conv ? await factsOf(db, conv.tenant_id, conv.id) : null, operatorId);
+}
+
+/** The conversation and what blocks `operatorId` from taking it over, read together. */
+export async function takeoverCheck(db: D1Database, repo: ConversationRepository, tenantId: string, id: string, operatorId: string): Promise<{ conv: ConversationRow | null; blocked: TakeoverBlocker | null }> {
+  const [conv, facts] = await Promise.all([repo.get(tenantId, id), factsOf(db, tenantId, id)]);
+  return { conv, blocked: blockerOf(conv, facts, operatorId) };
+}
+
+interface Facts {
+  opted: number;
+  rto: number;
+  newer: number;
+}
+const factsOf = (db: D1Database, tenantId: string, id: string) =>
+  db.prepare(`SELECT ${SUPPRESSED_SQL} AS opted, ${RTO_SQL} AS rto, (${NEWER_SQL}) AS newer FROM conversations WHERE tenant_id = ? AND id = ?`).bind(tenantId, id).first<Facts>();
+
+function blockerOf(conv: ConversationRow | null, f: Facts | null, operatorId: string): TakeoverBlocker | null {
   if (!conv) return "CONVERSATION_NOT_FOUND";
-  const f = await db
-    .prepare(
-      `SELECT ${SUPPRESSED_SQL} AS opted, ${RTO_SQL} AS rto, (${NEWER_SQL}) AS newer FROM conversations WHERE tenant_id = ? AND id = ?`,
-    )
-    .bind(conv.tenant_id, conv.id)
-    .first<{ opted: number; rto: number; newer: number }>();
   if (f?.opted || conv.state === "opted_out") return "OPTED_OUT";
   if (f?.rto) return "RTO_VERIFIED";
   if (conv.state === "human_takeover") return conv.takeover_operator_id === operatorId ? null : "HELD_BY_ANOTHER_OPERATOR";
@@ -62,7 +74,7 @@ export const SHIPMENT_RTO_SQL = `EXISTS (SELECT 1 FROM shipments s WHERE s.tenan
  * SHIPMENT_RTO_SQL are applied on top, inside the UPDATE. The agent gets the conversation back only
  * if it was live when taken over.
  */
-export async function releaseTarget(db: D1Database, conv: ConversationRow): Promise<{ state: ConversationRow["state"]; code: string | null }> {
+export async function releaseTarget(db: D1Database, conv: Pick<ConversationRow, "tenant_id" | "id">): Promise<{ state: ConversationRow["state"]; code: string | null }> {
   const f = await db
     .prepare(
       `SELECT c.takeover_prior_state AS prior, n.tms_status AS tms,

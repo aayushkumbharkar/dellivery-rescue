@@ -52,15 +52,13 @@ export class D1SuppressionStore implements SuppressionStore {
   }
 
   /** The widest opt-out that covers this shipment: 'shipment' must not be shown as the customer's. */
-  async scopeOf(q: SuppressionLookup): Promise<"contact" | "shipment" | null> {
-    const row = await this.db
+  scopeStmt(q: SuppressionLookup): D1PreparedStatement {
+    return this.db
       .prepare(
         `SELECT scope FROM customer_opt_outs WHERE tenant_id = ?1 AND ((scope = 'contact' AND brand_id = ?2 AND contact_hmac = ?3) OR (scope = 'shipment' AND shipment_id = ?4))
          ORDER BY scope LIMIT 1`,
       )
-      .bind(q.tenantId, q.brandId, q.contactHmac || "-", q.shipmentId)
-      .first<{ scope: "contact" | "shipment" }>();
-    return row?.scope ?? null;
+      .bind(q.tenantId, q.brandId, q.contactHmac || "-", q.shipmentId);
   }
 
   async isSuppressed(q: SuppressionLookup): Promise<boolean> {

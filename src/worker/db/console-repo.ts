@@ -151,12 +151,13 @@ export interface TimelineRow {
 }
 
 /** The SHIPMENT's timeline (all its attempts), newest 500, in order. */
-export async function shipmentTimeline(db: D1Database, tenantId: string, shipmentId: string): Promise<TimelineRow[]> {
-  const { results } = await db
+export const timelineOf = (db: D1Database, tenantId: string, shipmentId: string): D1PreparedStatement =>
+  db
     .prepare("SELECT id, event_type, actor, case_id, conversation_id, detail_json, at FROM shipment_timeline WHERE tenant_id = ? AND shipment_id = ? ORDER BY id DESC LIMIT 500")
-    .bind(tenantId, shipmentId)
-    .all<{ event_type: string; actor: string; case_id: string | null; conversation_id: string | null; detail_json: string; at: number }>();
-  return results.reverse().map((r) => ({ eventType: r.event_type, actor: r.actor, caseId: r.case_id, conversationId: r.conversation_id, detail: JSON.parse(r.detail_json) as Record<string, unknown>, at: r.at }));
+    .bind(tenantId, shipmentId);
+export function readTimeline(rows: unknown[]): TimelineRow[] {
+  const results = rows as { event_type: string; actor: string; case_id: string | null; conversation_id: string | null; detail_json: string; at: number }[];
+  return results.toReversed().map((r) => ({ eventType: r.event_type, actor: r.actor, caseId: r.case_id, conversationId: r.conversation_id, detail: JSON.parse(r.detail_json) as Record<string, unknown>, at: r.at }));
 }
 
 export interface AuditEntry {
@@ -200,14 +201,15 @@ export async function metricFacts(
 ): Promise<{ facts: CaseFacts[]; costMicroUsd: number | null }> {
   const w = where(tenantId, f);
   const cohort = `SELECT c.id ${CASE_FROM} WHERE ${w.sql}`;
-  const outboundAt = `(SELECT MIN(m.created_at) FROM conversations x JOIN messages m ON m.tenant_id = x.tenant_id AND m.conversation_id = x.id
+  // CROSS JOIN fixes the order: the case's conversations first. Left to choose, SQLite read every message of the tenant for every case.
+  const outboundAt = `(SELECT MIN(m.created_at) FROM conversations x CROSS JOIN messages m ON m.tenant_id = x.tenant_id AND m.conversation_id = x.id
       WHERE x.tenant_id = c.tenant_id AND x.case_id = c.id AND m.direction = 'outbound')`;
   const [cases, actions, events, cost] = await db.batch<Record<string, unknown>>([
     db
       .prepare(
         `SELECT c.id, c.shipment_id, c.created_at, c.attempt_no, c.attempted_at, c.status, s.status AS shipment_status, s.last_read_at, ${OPTED_SQL} AS suppressed,
            ${outboundAt} AS first_outbound,
-           EXISTS (SELECT 1 FROM conversations x JOIN messages m ON m.tenant_id = x.tenant_id AND m.conversation_id = x.id
+           EXISTS (SELECT 1 FROM conversations x CROSS JOIN messages m ON m.tenant_id = x.tenant_id AND m.conversation_id = x.id
              WHERE x.tenant_id = c.tenant_id AND x.case_id = c.id AND m.direction = 'inbound') AS has_inbound,
            (SELECT MIN(t.at) FROM shipment_timeline t WHERE t.tenant_id = c.tenant_id AND t.shipment_id = s.id AND t.case_id = c.id
              AND t.event_type = 'conversation_closed' AND json_extract(t.detail_json, '$.state') = 'closed_polite') AS polite_at,

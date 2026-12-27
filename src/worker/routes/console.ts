@@ -8,7 +8,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { createLogger } from "../../domain/logging/logger";
 import { decryptField } from "../../domain/privacy/crypto";
-import { D1ContactPreferences } from "../db/d1-contact-preferences";
+import { D1ContactPreferences, readPreferences, type PreferenceRow } from "../db/d1-contact-preferences";
 import { D1SuppressionStore } from "../db/d1-suppression-store";
 import { isAddressReadback } from "../../domain/conversation/templates";
 import { istDate, isValidCalendarDate, systemClock } from "../../domain/time/ist";
@@ -27,15 +27,16 @@ import {
 } from "../console/auth";
 import { maskMessage, maskName, maskPhone, maskPincode } from "../console/masking";
 import { computeMetrics } from "../console/metrics";
-import { createGuest, limitGuestActions, limitGuestSessions, releaseIfGuestGone, type LimitResult } from "../console/guest";
+import { admitGuest, createGuest, releaseIfGuestGone } from "../console/guest";
+import { admitGuestSession, GuestLimitError, type Admit } from "../console/guest-limits";
 import { demoEnabled, GUEST_TTL_MS, isGuestId } from "../console/guest-rules";
 import { chatLinkPath, createChatLink, DEFAULT_CHAT_LINK_TTL_MS } from "../chat/link";
 import { operatorAction, OperatorActionSchema } from "../console/operator-actions";
 import { operatorSend } from "../console/operator-send";
 import { startCaseChat } from "../console/start-chat";
-import { takeoverBlocker } from "../console/takeover-rules";
-import { auditStmt, getCase, listBrands, listCases, metricFacts, shipmentTimeline, type CaseDetailRow, type CaseFilters } from "../db/console-repo";
-import { ConversationRepository, type ConversationRow } from "../db/conversation-repo";
+import { takeoverCheck } from "../console/takeover-rules";
+import { auditStmt, getCase, listBrands, listCases, metricFacts, readTimeline, timelineOf, type CaseDetailRow, type CaseFilters } from "../db/console-repo";
+import { ConversationRepository, type ConversationRow, type MessageRow } from "../db/conversation-repo";
 import { D1ActionLedger } from "../db/d1-action-ledger";
 import { MAX_MESSAGE_CHARS, releaseConversation, takeoverConversation, type ServiceDeps } from "../conversations/service";
 import { isBase64Key32, type AppEnv } from "../env";
@@ -76,7 +77,6 @@ const MESSAGES: Record<string, string> = {
   TMS_RATE_LIMITED: "The TMS request limit is reached; try again shortly",
   PROVIDER_UNAVAILABLE: "The language service is not configured; no chat was started",
   DEMO_OFF: "The demo console is switched off",
-  RATE_LIMITED: "Too many requests from demo guests. Wait a moment and try again",
   OPT_OUT_NOT_RECORDED: "The opt-out could not be stored, so nothing was changed; try again now",
 };
 
@@ -114,6 +114,13 @@ const CaseQuery = z
   .strict();
 const MetricsQuery = z.object(RangeShape).strict();
 
+const waitText = (seconds: number) => (seconds < 90 ? `${seconds} second${seconds === 1 ? "" : "s"}` : `${Math.ceil(seconds / 60)} minutes`);
+const GUEST_LIMIT_TEXT: Record<GuestLimitError["code"], (wait: string) => string> = {
+  GUEST_SESSION_LIMIT: (w) => `The limit for new demo sessions is reached. Open the demo console again in ${w}`,
+  GUEST_CHANGE_LIMIT: (w) => `You have reached the limit for changes in this demo session. Nothing was changed; repeat it in ${w}. You can keep reading cases`,
+  GUEST_LIMITER_UNAVAILABLE: (w) => `The demo cannot accept this right now, and nothing was changed. Try again in ${w}`,
+};
+
 /** IST calendar dates, both inclusive. */
 const range = (q: { from?: string | undefined; to?: string | undefined }) => ({
   fromMs: q.from ? Date.parse(`${q.from}T00:00:00+05:30`) : undefined,
@@ -136,12 +143,18 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const claims = token ? await verifySession(c.env.OPERATOR_SESSION_SECRET!, token, now) : null;
     return claims ? operatorForSession(c.env, claims, now) : null;
   };
-  const limited = (c: Ctx, r: LimitResult): Response | null => {
-    if (r === null) return null;
-    if (r === "unavailable") return fail(c, 503, "CONFIG_INVALID");
-    c.header("Retry-After", String(r));
-    return fail(c, 429, "RATE_LIMITED");
+  /** Only guests are limited. Handed to the write paths, which call it once a change has passed every check. */
+  const admitFor = (c: Ctx): Admit | undefined => {
+    const op = c.get("operator");
+    return isGuestId(op.id) ? () => admitGuest(c.env, op, depsFor().clock.now()) : undefined;
   };
+  r.onError((e, c) => {
+    if (!(e instanceof GuestLimitError)) throw e; // the app's own handler
+    log().warn("guest_limited", { code: e.code, reason: e.reason });
+    c.header("Cache-Control", "no-store");
+    c.header("Retry-After", String(e.retryAfterSeconds));
+    return fail(c, e.code === "GUEST_LIMITER_UNAVAILABLE" ? 503 : 429, e.code, GUEST_LIMIT_TEXT[e.code](waitText(e.retryAfterSeconds)));
+  });
 
   r.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -155,10 +168,6 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     if (c.req.method === "POST" && (c.req.path.endsWith("/api/console/login") || c.req.path.endsWith("/api/console/guest"))) return next();
     const operator = await sessionOperator(c);
     if (!operator) return fail(c, 401, "UNAUTHENTICATED");
-    if (isGuestId(operator.id) && c.req.method !== "GET" && !c.req.path.endsWith("/api/console/logout")) {
-      const refused = limited(c, await limitGuestActions(c.env, operator.id, depsFor().clock.now()));
-      if (refused) return refused;
-    }
     c.set("operator", operator);
     await next();
   });
@@ -184,9 +193,11 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const current = await sessionOperator(c);
     if (current) return c.json({ operator: publicOperator(current) }); // never replaces a real operator's session
     const now = depsFor().clock.now();
-    const refused = limited(c, await limitGuestSessions(c.env, c.req.header("cf-connecting-ip"), now));
-    if (refused) return refused;
-    const guest = await createGuest(c.env, now);
+    const permit = await admitGuestSession(c.env, c.req.header("cf-connecting-ip"), now);
+    const guest = await createGuest(c.env, now).catch(async (e: unknown) => {
+      await permit.refund();
+      throw e;
+    });
     const token = await signSession(c.env.OPERATOR_SESSION_SECRET!, { userId: guest.id, tenantId: guest.tenantId, epoch: 0, expiresAt: now + GUEST_TTL_MS });
     setCookie(c, SESSION_COOKIE, token, { ...cookie, maxAge: GUEST_TTL_MS / 1000 });
     log().info("console_guest_started", { operator_id: guest.id });
@@ -231,7 +242,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
   r.post("/cases/:caseId/actions", async (c) => {
     const b = await body(c, ActionBody);
     if (b instanceof Response) return b;
-    const res = await operatorAction(c.env, depsFor(), c.get("operator"), c.req.param("caseId"), b.action, b.requestId);
+    const res = await operatorAction(c.env, depsFor(), c.get("operator"), c.req.param("caseId"), b.action, b.requestId, admitFor(c));
     if (!res.ok) return fail(c, res.status, res.code);
     const { outcome, actionType, code, actionId, reconciled, paymentLink, unresolved } = res.result;
     log().info("console_action", { operator_id: c.get("operator").id, action_type: actionType, outcome, code: code ?? null });
@@ -242,17 +253,16 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const op = c.get("operator");
     const id = c.req.param("id");
     const repo = new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!);
-    let conv = await repo.get(op.tenantId, id);
-    let blocked = await takeoverBlocker(c.env.DB, conv, op.id);
-    if (blocked === "HELD_BY_ANOTHER_OPERATOR" && (await releaseIfGuestGone(c.env, depsFor(), conv))) {
-      conv = await repo.get(op.tenantId, id);
-      blocked = await takeoverBlocker(c.env.DB, conv, op.id);
-    }
+    const check = () => takeoverCheck(c.env.DB, repo, op.tenantId, id, op.id);
+    let { conv, blocked } = await check();
+    if (blocked === "HELD_BY_ANOTHER_OPERATOR" && (await releaseIfGuestGone(c.env, depsFor(), conv))) ({ conv, blocked } = await check());
     if (blocked) return fail(c, blocked === "CONVERSATION_NOT_FOUND" ? 404 : 409, blocked);
+    if (conv?.state === "human_takeover") return c.json({ ok: true }); // already theirs: nothing to change
+    const permit = await admitFor(c)?.();
     if (await takeoverConversation(c.env, depsFor(), op.tenantId, id, op.id)) return c.json({ ok: true });
+    await permit?.refund();
     // Lost a race between the check and the update: say why from the current state.
-    const why = await takeoverBlocker(c.env.DB, await repo.get(op.tenantId, id), op.id);
-    return fail(c, 409, why ?? "CONVERSATION_BUSY");
+    return fail(c, 409, (await check()).blocked ?? "CONVERSATION_BUSY");
   });
 
   r.post("/conversations/:id/release", async (c) => {
@@ -260,7 +270,12 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const id = c.req.param("id");
     const conv = await new ConversationRepository(c.env.DB, c.env.DATA_ENCRYPTION_KEY!).get(op.tenantId, id);
     if (!conv) return fail(c, 404, "CONVERSATION_NOT_FOUND");
-    if (!(await releaseConversation(c.env, depsFor(), op.tenantId, id, op.id))) return fail(c, 409, "NOT_TAKEN_OVER");
+    if (conv.state !== "human_takeover" || conv.takeover_operator_id !== op.id) return fail(c, 409, "NOT_TAKEN_OVER");
+    const permit = await admitFor(c)?.();
+    if (!(await releaseConversation(c.env, depsFor(), op.tenantId, id, op.id))) {
+      await permit?.refund();
+      return fail(c, 409, "NOT_TAKEN_OVER");
+    }
     return c.json({ ok: true });
   });
 
@@ -300,7 +315,7 @@ export function consoleRoutes(overrides: Partial<ServiceDeps> = {}) {
     const b = await body(c, SendBody);
     if (b instanceof Response) return b;
     const op = c.get("operator");
-    const res = await operatorSend(c.env, depsFor(), op.tenantId, c.req.param("id"), op.id, b.text, b.requestId);
+    const res = await operatorSend(c.env, depsFor(), op.tenantId, c.req.param("id"), op.id, b.text, b.requestId, admitFor(c));
     if (res.ok) return c.json({ messageId: res.messageId });
     const status = res.code === "CONVERSATION_NOT_FOUND" ? 404 : res.code === "FORBIDDEN_PROMISE" ? 422 : res.code === "CONFIG_INVALID" ? 503 : 409;
     return fail(c, status, res.code);
@@ -339,17 +354,25 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
     : null;
 
   const ledger = new D1ActionLedger(env.DB, dataKey);
-  const ids = (await env.DB.prepare("SELECT id FROM shipment_actions WHERE tenant_id = ? AND shipment_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 15").bind(t, row.shipment_id).all<{ id: string }>()).results.reverse();
-  const records = (await Promise.all(ids.map((a) => ledger.get(a.id)))).filter((a) => a !== null);
+  const contact = { tenantId: t, brandId: row.brand_id, contactHmac: row.phone_hmac ?? "", shipmentId: row.shipment_id };
+  // One round trip, and one consistent picture: D1 answers one request at a time, so many small ones block everybody.
+  const [actionRows, convRows, messageRows, scope, preferences, timeline] = (
+    await env.DB.batch<unknown>([
+      ledger.recentStmt(t, row.shipment_id, 15),
+      ...repo.recentStmts(t, row.id, 3),
+      new D1SuppressionStore(env.DB, systemClock).scopeStmt(contact),
+      new D1ContactPreferences(env.DB).currentStmt(contact, now),
+      timelineOf(env.DB, t, row.shipment_id),
+    ])
+  ).map((r) => r.results) as [unknown[], ConversationRow[], MessageRow[], { scope: "contact" | "shipment" }[], PreferenceRow[], unknown[]];
+  const records = (await ledger.records(actionRows)).reverse();
 
   // Every value known for this case, so none of them survives masking.
   const known: string[] = [name ?? "", phone ?? "", address?.line1 ?? "", address?.landmark ?? "", address?.pincode ?? ""];
   for (const a of records) if (a.actionType === "address_update") known.push(...["line1", "landmark", "pincode"].map((k) => String(a.payload[k] ?? "")));
 
-  const convRows = (await env.DB.prepare("SELECT id FROM conversations WHERE tenant_id = ? AND case_id = ? ORDER BY rowid DESC LIMIT 3").bind(t, row.id).all<{ id: string }>()).results.reverse();
   const conversations = [];
-  for (const { id } of convRows) {
-    const conv = (await repo.get(t, id))!;
+  for (const conv of convRows.reverse()) {
     const state = await repo.decryptState(conv);
     const customer = await repo.decryptCustomer(conv);
     const draft = state?.draftAddress;
@@ -375,7 +398,7 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
       reminderStatus: conv.reminder_status,
       confirmationStatus: conv.confirmation_status,
       collectedFields: JSON.parse(conv.collected_fields_json) as Record<string, unknown>,
-      messages: (await repo.listMessages(t, conv.id)).map((m) => ({
+      messages: (await repo.readMessages(t, conv.id, messageRows.filter((m) => m.conversation_id === conv.id))).map((m) => ({
         id: m.id,
         direction: m.direction,
         sender: m.sender,
@@ -406,8 +429,8 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
       nextAttempt: row.next_attempt_date ? { date: row.next_attempt_date, slot: row.next_attempt_slot } : null,
       optedOut: !!row.opted_out,
       // 'shipment': this shipment only, not the customer (no phone on record, or an evaluator tenant).
-      optOutScope: await new D1SuppressionStore(env.DB, systemClock).scopeOf({ tenantId: t, brandId: row.brand_id, contactHmac: row.phone_hmac ?? "", shipmentId: row.shipment_id }),
-      contact: await new D1ContactPreferences(env.DB).current({ tenantId: t, brandId: row.brand_id, contactHmac: row.phone_hmac ?? "", shipmentId: row.shipment_id }, now),
+      optOutScope: scope[0]?.scope ?? null,
+      contact: readPreferences(preferences),
       rtoVerifiedAt: row.rto_verified_at,
       lastReadAt: row.last_read_at,
     },
@@ -437,6 +460,6 @@ async function caseView(env: AppEnv, op: Operator, row: CaseDetailRow, masked: b
       mismatchedFields: a.verification?.mismatchedFields ?? [],
       createdAt: a.createdAt,
     })),
-    timeline: await shipmentTimeline(env.DB, t, row.shipment_id),
+    timeline: readTimeline(timeline),
   };
 }

@@ -23,7 +23,12 @@ export interface Operator {
   role: OperatorRole;
   displayName: string;
   tenantKind: "production" | "evaluator";
+  /** A guest whose first change is already on record (GUEST_ACTIVE). Never sent to the browser. */
+  marked?: true;
 }
+/** The audit row that says a guest changed something, so their record must stay. */
+export const GUEST_ACTIVE = "console.guest_active";
+export const GUEST_MARK_SQL = "SELECT 1 AS hit FROM audit_events WHERE tenant_id = ? AND action = ? AND target_id = ? LIMIT 1";
 
 export const accessKeyHash = (identityHmacKeyB64: string, accessKey: string) => hmacSha256Hex(identityHmacKeyB64, accessKeyMessage(accessKey));
 
@@ -58,10 +63,13 @@ export async function operatorByAccessKey(db: D1Database, identityHmacKeyB64: st
 }
 
 export async function operatorForSession(env: Pick<AppEnv, "DB" | "DEMO_ENABLED">, s: SessionClaims, now: number): Promise<Operator | null> {
-  const r = await env.DB.prepare(`${USER_SQL} AND u.tenant_id = ? AND u.id = ?`).bind(s.tenantId, s.userId).first<UserRow>();
+  const [r, marked] = await Promise.all([
+    env.DB.prepare(`${USER_SQL} AND u.tenant_id = ? AND u.id = ?`).bind(s.tenantId, s.userId).first<UserRow>(),
+    isGuestId(s.userId) ? env.DB.prepare(GUEST_MARK_SQL).bind(s.tenantId, GUEST_ACTIVE, s.userId).first() : null,
+  ]);
   if (!r || r.session_epoch !== s.epoch) return null;
   if (isGuestId(r.id) && !guestMayAct(env, { tenantId: r.tenant_id, role: r.role, createdAt: r.created_at }, now)) return null;
-  return toOperator(r);
+  return { ...toOperator(r), ...(marked ? { marked: true } : {}) };
 }
 
 export async function revokeSessions(db: D1Database, op: Operator): Promise<void> {

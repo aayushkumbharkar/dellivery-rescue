@@ -2,50 +2,42 @@
  * Guest mode of the Ops console (public demo): a temporary `ops_agent` of the demo tenant, created without a
  * key. Nothing about it comes from the request. The access key every operator row needs is random and discarded.
  */
-import { hmacSha256Hex } from "../../domain/privacy/crypto";
 import { DEMO_TENANT_ID } from "../config/tenants";
 import { releaseConversation, type ServiceDeps } from "../conversations/service";
+import { auditStmt } from "../db/console-repo";
 import type { ConversationRow } from "../db/conversation-repo";
 import type { AppEnv } from "../env";
+import { safeToRepeat } from "../db/read-retry";
 import { ensureTenant } from "../tms/client-factory";
-import { provisionOperator, type Operator } from "./auth";
-import { guestCutoff, isGuestId, networkOf, newGuestId } from "./guest-rules";
-
-/** [ASSUMPTION] Enough for a group of reviewers behind one address, and within the Free plan. */
-export const GUEST_LIMITS = {
-  sessionsPerNetwork: { limit: 10, windowMs: 60 * 60_000 },
-  sessionsOverall: { limit: 200, windowMs: 60 * 60_000 },
-  actionsPerGuest: { limit: 30, windowMs: 60_000 },
-  actionsOverall: { limit: 600, windowMs: 10 * 60_000 },
-} as const;
-
-/** Seconds to wait, or null when allowed. "unavailable" when there is no limiter: callers refuse. */
-export type LimitResult = number | null | "unavailable";
-
-async function takeAll(env: AppEnv, now: number, checks: [name: string, rule: { limit: number; windowMs: number }][]): Promise<LimitResult> {
-  if (!env.GUEST_LIMITER) return "unavailable";
-  for (const [name, { limit, windowMs }] of checks) {
-    const wait = await env.GUEST_LIMITER.get(env.GUEST_LIMITER.idFromName(name)).take(limit, windowMs, now);
-    if (wait !== null) return wait;
-  }
-  return null;
-}
-
-/** The address is used only as a keyed hash that names a counter; it is neither stored nor logged. */
-export async function limitGuestSessions(env: AppEnv, ip: string | undefined, now: number): Promise<LimitResult> {
-  const network = await hmacSha256Hex(env.IDENTITY_HMAC_KEY!, `guest-network:v1|${networkOf(ip ?? "unknown")}`);
-  return takeAll(env, now, [[`sessions:${network}`, GUEST_LIMITS.sessionsPerNetwork], ["sessions:all", GUEST_LIMITS.sessionsOverall]]);
-}
-
-export const limitGuestActions = (env: AppEnv, guestId: string, now: number): Promise<LimitResult> =>
-  takeAll(env, now, [[`actions:${guestId}`, GUEST_LIMITS.actionsPerGuest], ["actions:all", GUEST_LIMITS.actionsOverall]]);
+import { GUEST_ACTIVE, GUEST_MARK_SQL, provisionOperator, type Operator } from "./auth";
+import { admitGuestChange, type Permit } from "./guest-limits";
+import { GUEST_TTL_MS, guestCutoff, guestIdAt, isGuestId, newGuestId } from "./guest-rules";
 
 export async function createGuest(env: AppEnv, now: number): Promise<Operator> {
   await ensureTenant(env.DB, DEMO_TENANT_ID, "evaluator", "Demo (synthetic)", now, "DEMO_TENANT_ID");
-  const id = newGuestId();
+  const id = newGuestId(now);
   const guest = { tenantId: DEMO_TENANT_ID, displayName: "Demo guest", role: "ops_agent" as const };
   await provisionOperator(env.DB, env.IDENTITY_HMAC_KEY!, { ...guest, userId: id, email: `${id}@demo.invalid`, now });
   return { id, ...guest, tenantKind: "evaluator" };
+}
+
+/**
+ * Charges a guest for one change, and before a guest's first one records that they changed something. From then
+ * on the timeline or audit may name them, so their record is kept (see purgeUnusedGuests).
+ */
+export async function admitGuest(env: AppEnv, guest: Operator, now: number): Promise<Permit> {
+  const permit = await admitGuestChange(env, guest.id, now);
+  if (guest.marked) return permit;
+  const mark = auditStmt(
+    env.DB,
+    { tenantId: DEMO_TENANT_ID, actorId: guest.id, action: GUEST_ACTIVE, targetType: "operator", targetId: guest.id, detail: {}, at: now },
+    { sql: `NOT EXISTS (${GUEST_MARK_SQL})`, binds: [DEMO_TENANT_ID, GUEST_ACTIVE, guest.id] },
+  );
+  await safeToRepeat(() => mark.run()).catch(async (e: unknown) => {
+    await permit.refund();
+    throw e;
+  });
+  return permit;
 }
 
 /** Signed out, expired, or the demo is off. Binds: cutoff. */
@@ -78,4 +70,30 @@ export async function sweepGuestTakeovers(env: AppEnv, deps: ServiceDeps): Promi
   let n = 0;
   for (const r of results) if (await releaseConversation(env, deps, DEMO_TENANT_ID, r.id, r.holder)) n++;
   return n;
+}
+
+const PURGE_BATCH = 50;
+const PURGE_AFTER_MS = GUEST_TTL_MS + 60 * 60_000;
+/** Older ones have been looked at many times; this keeps the scan small. */
+const PURGE_WINDOW_MS = 24 * 60 * 60_000;
+
+/**
+ * Cron: deletes expired guests who never changed anything, so nothing refers to them. Ids start with the creation
+ * time, so this reads one id range. The foreign key on takeovers would refuse the whole batch if that were ever wrong.
+ */
+export async function purgeUnusedGuests(env: AppEnv, now: number): Promise<number> {
+  const until = now - PURGE_AFTER_MS;
+  const { results } = await env.DB.prepare(
+    `SELECT u.id FROM users u WHERE u.tenant_id = ?1 AND u.id >= ?2 AND u.id < ?3 AND u.created_at <= ?4
+       AND NOT EXISTS (SELECT 1 FROM audit_events a WHERE a.tenant_id = ?1 AND a.action = ?5 AND a.target_id = u.id) LIMIT ?6`,
+  )
+    .bind(DEMO_TENANT_ID, guestIdAt(until - PURGE_WINDOW_MS), guestIdAt(until), until, GUEST_ACTIVE, PURGE_BATCH)
+    .all<{ id: string }>();
+  if (results.length === 0) return 0;
+  const ids = JSON.stringify(results.map((r) => r.id));
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM operator_credentials WHERE tenant_id = ? AND user_id IN (SELECT value FROM json_each(?))").bind(DEMO_TENANT_ID, ids),
+    env.DB.prepare("DELETE FROM users WHERE tenant_id = ? AND id IN (SELECT value FROM json_each(?))").bind(DEMO_TENANT_ID, ids),
+  ]);
+  return results.length;
 }

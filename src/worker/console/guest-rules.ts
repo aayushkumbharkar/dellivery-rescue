@@ -7,7 +7,9 @@ import { DEMO_TENANT_ID } from "../config/tenants";
 export const GUEST_TTL_MS = 2 * 60 * 60_000;
 const GUEST_PREFIX = "gst_";
 
-export const newGuestId = (): string => `${GUEST_PREFIX}${crypto.randomUUID().replaceAll("-", "")}`;
+/** The first id a guest created at this moment could have: ids sort by creation time. */
+export const guestIdAt = (at: number): string => `${GUEST_PREFIX}${at.toString(16).padStart(12, "0")}`;
+export const newGuestId = (now: number): string => `${guestIdAt(now)}${crypto.randomUUID().replaceAll("-", "").slice(-20)}`;
 export const isGuestId = (id: string): boolean => id.startsWith(GUEST_PREFIX);
 export const demoEnabled = (env: { DEMO_ENABLED?: string }): boolean => env.DEMO_ENABLED === "true";
 
