@@ -25,6 +25,10 @@ import { LlmGateway } from "../../ai/gateway";
 import { MockProvider } from "../../ai/mock-provider";
 import type { LlmProvider } from "../../ai/provider";
 import { CloudflareWorkersAIProvider, WORKERS_AI_DEFAULT_MODEL, type AiBinding } from "../../ai/workers-ai-provider";
+import { addressFieldsFor } from "../chat/view";
+import { ADDRESS_FIELDS, type ChatAddressRequest } from "../../shared/contracts/chat";
+import { releaseTarget, SETTLED_SQL, SHIPMENT_RTO_SQL, SUPPRESSED_SQL, TAKEABLE_SQL, takeoverBlocker } from "../console/takeover-rules";
+import { sanitizeDetail } from "../db/timeline";
 import { evaluateEligibility, evaluateTurnEligibility, type EligibilityResult, type ShipmentEvidence } from "../../domain/cases/eligibility";
 import { normalizeReasonCode } from "../../domain/cases/reason";
 import { ConversationEngine, type EngineContext, type EngineState, type TurnResult } from "../../domain/conversation/engine";
@@ -475,22 +479,54 @@ async function acquireLease(repo: ConversationRepository, deps: ServiceDeps, ten
   }
 }
 
-export async function handleMessage(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, text: string): Promise<TurnOutcome> {
+/** What one turn is about: a customer's message, or the structured address form. */
+interface TurnInput {
+  text: string;
+  form?: ChatAddressRequest;
+}
+
+export function handleMessage(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, text: string): Promise<TurnOutcome> {
+  return leasedTurn(env, deps, tenantId, conversationId, { text }, providerFor(env, deps));
+}
+
+/**
+ * The address form as ONE turn under the turn lease. No value reaches the gateway or a model, so it
+ * needs no provider. Nothing is recorded if the conversation no longer takes these fields.
+ */
+export function submitStructuredAddress(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, fields: ChatAddressRequest): Promise<TurnOutcome> {
+  const text = ADDRESS_FIELDS.map((f) => fields[f]).filter(Boolean).join(", ");
+  return leasedTurn(env, deps, tenantId, conversationId, { text, form: fields }, new MockProvider());
+}
+
+async function leasedTurn(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, input: TurnInput, provider: LlmProvider | null): Promise<TurnOutcome> {
   const repo = new ConversationRepository(env.DB, keys(env).data);
   const first = await repo.get(tenantId, conversationId);
   if (!first) return err(404, "CONVERSATION_NOT_FOUND"); // tenant-scoped: another tenant's id is "not found"
-  const provider = providerFor(env, deps);
   if (!provider) return err(503, "PROVIDER_UNAVAILABLE");
 
   const lease = await acquireLease(repo, deps, tenantId, conversationId, `turn_${crypto.randomUUID()}`, TURN_LEASE_MS, deps.lockWaitMs ?? DEFAULT_LOCK_WAIT_MS);
   if (!lease) return err(409, "CONVERSATION_BUSY");
   try {
     // Takeover epoch token (DO): null while a human has the conversation.
-    const token = await actorFor(env, conversationId).beginAgentTurn();
-    return await runTurn(env, deps, repo, tenantId, conversationId, text, lease, token, provider);
+    const token = await agentToken(env, deps, repo, tenantId, conversationId);
+    return await runTurn(env, deps, repo, tenantId, conversationId, input, lease, token, provider);
   } finally {
     await repo.releaseLease(lease).catch(() => undefined);
   }
+}
+
+/**
+ * D1 decides who holds a conversation. If it is not taken over but the actor still is (a release
+ * that did not reach the actor), free the actor so the agent is not silenced.
+ */
+async function agentToken(env: AppEnv, deps: ServiceDeps, repo: ConversationRepository, tenantId: string, conversationId: string): Promise<TurnToken | null> {
+  const stub = actorFor(env, conversationId);
+  const token = await stub.beginAgentTurn();
+  if (token !== null || (await repo.get(tenantId, conversationId))!.state === "human_takeover") return token;
+  const holder = (await stub.lockState()).takeover?.operatorId;
+  if (holder) await stub.release(holder);
+  logger(deps).warn("actor_hold_released", { conversation_id: conversationId });
+  return stub.beginAgentTurn();
 }
 
 async function runTurn(
@@ -499,13 +535,20 @@ async function runTurn(
   repo: ConversationRepository,
   tenantId: string,
   conversationId: string,
-  text: string,
+  input: TurnInput,
   lease: ConversationLease,
   token: TurnToken | null,
   provider: LlmProvider,
 ): Promise<TurnOutcome> {
   const now = deps.clock.now();
   const conv = (await repo.get(tenantId, conversationId))!; // reload under the lease; conv.version is the fence's expected version
+  const { text, form } = input;
+  if (form) {
+    // Checked under the lease: a turn that ran first may have moved the conversation on.
+    const needed = addressFieldsFor(conv);
+    if (needed.length === 0 || token === null) return err(409, "ADDRESS_NOT_EXPECTED");
+    if (needed.some((f) => !form[f])) return err(409, "TURN_SUPERSEDED");
+  }
   const customer = await repo.decryptCustomer(conv);
   const log = logger(deps, sensitiveOf(customer));
   const tl = (eventType: TimelineEntry["eventType"], actor: TimelineEntry["actor"], detail: TimelineEntry["detail"], g: CommitGuard): D1PreparedStatement =>
@@ -645,7 +688,7 @@ async function runTurn(
     return { kind: "ok", messages: [] };
   };
 
-  const stop = isStandaloneStop(text);
+  const stop = !form && isStandaloneStop(text);
   // 0. D3-11: a standalone STOP anywhere but an in-progress, agent-held conversation (closed,
   //    ineligible, finished, opted out, taken over): honoured silently, no eligibility read needed.
   if (stop && !(ACTIVE_STATES.has(conv.state) && token !== null)) {
@@ -735,7 +778,7 @@ async function runTurn(
   // 3. Privacy pipeline -> gateway (mock) -> deterministic policy -> ActionExecutor (verified writes).
   //    TMS writes and their ledger rows are governed by the ActionExecutor's own per-AWB lock,
   //    idempotency key and ledger; they are not rolled back if this turn's commit is refused.
-  const res: TurnResult = await engine.handle(ctx, prev, text);
+  const res: TurnResult = form ? await engine.submitAddress(ctx, prev, form) : await engine.handle(ctx, prev, text);
 
   // 4. A takeover that landed during the turn invalidates the agent's reply (the takeover
   //    also bumps the D1 fence, so the commit below is refused in that case anyway).
@@ -1060,37 +1103,73 @@ async function recheckEligibility(env: AppEnv, deps: ServiceDeps, conv: Conversa
 export async function takeoverConversation(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string): Promise<boolean> {
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
-  const conv = await repo.get(tenantId, conversationId);
-  if (!conv) return false;
   const stub = actorFor(env, conversationId);
-  const { epoch } = await stub.takeover(operatorId); // atomically invalidates any in-flight agent turn
-  await stub.cancelTimer();
-  // D1 fence: bumping lease_fence (and version) and clearing the owner makes any in-flight
-  // turn or timer commit fail its fenced head, so it can never overwrite the takeover.
-  await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE conversations SET state = 'human_takeover', takeover_operator_id = ?, takeover_epoch = ?, takeover_at = ?,
-         reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, version = version + 1, updated_at = ?,
-         lease_owner = NULL, lease_expires_at = NULL, lease_fence = lease_fence + 1
-       WHERE tenant_id = ? AND id = ?`,
-    ).bind(operatorId, epoch, now, now, tenantId, conversationId),
-    env.DB.prepare("UPDATE reminder_jobs SET status = 'cancelled', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled'").bind(now, tenantId, conversationId),
-    timelineStmt(env.DB, { tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, conversationId, eventType: "takeover_started", actor: "operator", detail: { operator_id: operatorId, epoch }, at: now }),
-  ]);
-  return true;
+  // Optimistic: retried only if a turn or timer moved the row between the read and the update.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const conv = await repo.get(tenantId, conversationId);
+    if (!conv || (await takeoverBlocker(env.DB, conv, operatorId))) return false;
+    if (conv.state === "human_takeover") return true; // already held by this operator
+    // Every statement of the batch (one transaction) carries the same condition; the head runs last.
+    const where = `tenant_id = ? AND id = ? AND version = ? AND ${TAKEABLE_SQL}`;
+    const at = [tenantId, conversationId, conv.version];
+    // The D1 head comes first: it decides which operator wins, and bumping lease_fence (and version) and
+    // clearing the owner makes any in-flight turn or timer commit fail its fenced head.
+    const res = await env.DB.batch([
+      env.DB.prepare(`UPDATE reminder_jobs SET status = 'cancelled', updated_at = ? WHERE tenant_id = ? AND conversation_id = ? AND status = 'scheduled' AND EXISTS (SELECT 1 FROM conversations WHERE ${where})`).bind(now, tenantId, conversationId, ...at),
+      env.DB.prepare(
+        `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
+         SELECT ?, ?, ?, ?, 'takeover_started', 'operator', ?, ? WHERE EXISTS (SELECT 1 FROM conversations WHERE ${where})`,
+      ).bind(tenantId, conv.shipment_id, conv.case_id, conversationId, JSON.stringify(sanitizeDetail({ operator_id: operatorId, epoch: conv.takeover_epoch + 1 })), now, ...at),
+      env.DB.prepare(
+        `UPDATE conversations SET takeover_prior_state = state, state = 'human_takeover', takeover_operator_id = ?, takeover_epoch = takeover_epoch + 1, takeover_at = ?,
+           reminder_status = CASE WHEN reminder_status = 'scheduled' THEN 'cancelled' ELSE reminder_status END, version = version + 1, updated_at = ?,
+           lease_owner = NULL, lease_expires_at = NULL, lease_fence = lease_fence + 1
+         WHERE ${where}`,
+      ).bind(operatorId, now, now, ...at),
+    ]);
+    if ((res[2]?.meta.changes ?? 0) === 0) continue;
+    await stub.takeover(operatorId); // invalidates any in-flight agent turn's reply
+    await stub.cancelTimer();
+    // A release that ran between the two writes must not leave the actor held.
+    const after = await repo.get(tenantId, conversationId);
+    if (after?.takeover_operator_id !== operatorId) await stub.release(operatorId);
+    return true;
+  }
+  return false;
 }
 
-/** Hands control back; automated replies resume. Reminders are NOT re-armed (one reminder policy, then Ops). */
+/**
+ * Hands control back. The agent resumes only if the conversation was live when taken over and nothing
+ * finished it since (opt-out, RTO, a booking, closed NDR). Reminders are NOT re-armed.
+ */
 export async function releaseConversation(env: AppEnv, deps: ServiceDeps, tenantId: string, conversationId: string, operatorId: string): Promise<boolean> {
   const now = deps.clock.now();
   const repo = new ConversationRepository(env.DB, keys(env).data);
   const conv = await repo.get(tenantId, conversationId);
-  if (!conv || conv.state !== "human_takeover") return false;
-  const ok = await actorFor(env, conversationId).release(operatorId);
-  if (!ok) return false;
-  await env.DB.batch([
-    env.DB.prepare("UPDATE conversations SET state = 'awaiting_reply', takeover_operator_id = NULL, version = version + 1, updated_at = ? WHERE tenant_id = ? AND id = ? AND state = 'human_takeover'").bind(now, tenantId, conversationId),
-    timelineStmt(env.DB, { tenantId, shipmentId: conv.shipment_id, caseId: conv.case_id, conversationId, eventType: "takeover_released", actor: "operator", detail: { operator_id: operatorId }, at: now }),
+  if (!conv || conv.state !== "human_takeover" || conv.takeover_operator_id !== operatorId) return false;
+  const target = await releaseTarget(env.DB, conv);
+  await deps.beforeCommit?.(conversationId);
+  const where = "tenant_id = ? AND id = ? AND version = ? AND state = 'human_takeover' AND takeover_operator_id = ?";
+  const at = [tenantId, conversationId, conv.version, operatorId];
+  const res = await env.DB.batch([
+    env.DB.prepare(
+      `INSERT INTO shipment_timeline (tenant_id, shipment_id, case_id, conversation_id, event_type, actor, detail_json, at)
+       SELECT ?, ?, ?, ?, 'takeover_released', 'operator', ?, ? WHERE EXISTS (SELECT 1 FROM conversations WHERE ${where})`,
+    ).bind(tenantId, conv.shipment_id, conv.case_id, conversationId, JSON.stringify(sanitizeDetail({ operator_id: operatorId })), now, ...at),
+    // Suppression, a verified write and RTO are decided inside the update, so whatever committed wins.
+    env.DB.prepare(
+      `UPDATE conversations SET state = CASE WHEN ${SUPPRESSED_SQL} THEN 'opted_out' WHEN ${SETTLED_SQL} THEN 'verified_closed' WHEN ${SHIPMENT_RTO_SQL} THEN 'ineligible' ELSE ? END,
+         eligibility_code = CASE WHEN ${SETTLED_SQL} THEN eligibility_code WHEN ${SHIPMENT_RTO_SQL} THEN 'SHIPMENT_RTO' ELSE COALESCE(?, eligibility_code) END,
+         takeover_operator_id = NULL, takeover_prior_state = NULL, version = version + 1, updated_at = ?
+       WHERE ${where}`,
+    ).bind(target.state, target.code, now, ...at),
   ]);
+  if ((res[1]?.meta.changes ?? 0) === 0) return false;
+  // D1 has released. The actor is retried once; if it still fails, the next turn frees it.
+  const stub = actorFor(env, conversationId);
+  await stub
+    .release(operatorId)
+    .catch(() => stub.release(operatorId))
+    .catch((e: unknown) => logger(deps).warn("actor_release_failed", { conversation_id: conversationId, error: e instanceof Error ? e.name : "unknown" }));
   return true;
 }

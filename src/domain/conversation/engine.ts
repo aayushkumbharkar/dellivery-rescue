@@ -330,6 +330,27 @@ export class ConversationEngine {
     }
   }
 
+  /**
+   * The structured address form: every field in one turn, with no gateway or model call. The same
+   * pincode and serviceability checks and the same single readback as typed capture.
+   */
+  async submitAddress(ctx: EngineContext, prev: EngineState, fields: Partial<Record<CapturableField, string | undefined>>): Promise<TurnResult> {
+    const state: EngineState = structuredClone(prev);
+    if (state.status === "opted_out" || (await this.suppressed(ctx))) {
+      state.status = "opted_out";
+      return { state, messages: [], trace: trace(null, "opt_out") };
+    }
+    // Values already captured count only while the engine is still collecting.
+    const kept = state.status === "collecting_fields" ? state.draftAddress : { line1: null, landmark: null, pincode: null };
+    state.draftAddress = { line1: fields.line1 ?? kept.line1, landmark: fields.landmark ?? kept.landmark, pincode: fields.pincode ?? kept.pincode };
+    state.pending = null;
+    state.partialReattempt = null;
+    state.awaitingField = null;
+    state.status = "awaiting_reply";
+    const res = await this.afterAddressDraft(ctx, state, "not_called");
+    return { ...res, trace: { ...res.trace, intent: "address_update" } };
+  }
+
   private planReattempt(state: EngineState, temporal: TemporalTrace, llm: TurnTrace["llm"]): TurnResult {
     const r = this.planResolvedReattempt(state, temporal.final, llm);
     return { ...r, trace: { ...r.trace, temporal } };

@@ -25,6 +25,7 @@
     "eval:measure": "vitest run --project eval test/eval/measure.eval.test.ts",
     "eval:llm": "vitest run --config vitest.llm.config.ts",
     "env:check": "node scripts/check-env.mjs",
+    "operator:provision": "node scripts/provision-operator.mjs",
     "env:check:live": "node scripts/check-env.mjs --profile live",
     "env:init": "node scripts/check-env.mjs --init-missing",
     "test:live": "vitest run --config vitest.live.config.ts",

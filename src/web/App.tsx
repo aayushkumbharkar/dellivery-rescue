@@ -1,8 +1,9 @@
 /**
- * Stage 1 web shell: a status page only. The customer chat (Stage 5) and the
- * Ops console (Stage 6) are not built yet, and this page does not pretend otherwise.
+ * Web shell: the customer chat (signed link, /c), the Ops console (/console) and a status page.
  */
 import { useEffect, useState } from "react";
+import { ChatPage } from "./chat/ChatPage";
+import { ConsoleApp } from "./console/ConsoleApp";
 
 interface Ready {
   ready: boolean;
@@ -12,6 +13,14 @@ interface Ready {
 }
 
 export function App() {
+  // Customer chat (signed link) and Ops console (operator session). Everything else is the status page.
+  const path = window.location.pathname;
+  if (path === "/c" || path.startsWith("/c/")) return <ChatPage />;
+  if (path === "/console" || path.startsWith("/console/")) return <ConsoleApp />;
+  return <StatusPage />;
+}
+
+function StatusPage() {
   const [health, setHealth] = useState<string>("checking…");
   const [ready, setReady] = useState<Ready | null>(null);
 
@@ -29,7 +38,7 @@ export function App() {
   return (
     <main style={{ fontFamily: "system-ui, sans-serif", maxWidth: 640, margin: "3rem auto", padding: "0 1rem", lineHeight: 1.5 }}>
       <h1>Dellivery Rescue</h1>
-      <p>Failed-delivery (NDR) resolution. Stage 1: foundation only.</p>
+      <p>Failed-delivery (NDR) resolution.</p>
       <dl>
         <dt>API health</dt>
         <dd data-testid="health">{health}</dd>
@@ -42,9 +51,9 @@ export function App() {
           </>
         )}
         <dt>Evaluator API</dt>
-        <dd>{ready ? (ready.eval_api_enabled ? "enabled (not implemented in Stage 1)" : "disabled") : "unknown"}</dd>
+        <dd>{ready ? (ready.eval_api_enabled ? "enabled" : "disabled") : "unknown"}</dd>
       </dl>
-      <p>Not built yet: customer chat (Stage 5), Ops console (Stage 6).</p>
+      <p>Customer chat opens from a signed link. Operators sign in at <a href="/console">/console</a>.</p>
     </main>
   );
 }

@@ -32,6 +32,8 @@ export interface AppEnv {
   CHAT_LINK_SECRET?: string;
   /** base64 32 bytes; derives per-tenant webhook path tokens. Optional until webhooks are registered. */
   WEBHOOK_SECRET?: string;
+  /** base64 32 bytes; signs Ops console sessions. Without it the console answers 503. */
+  OPERATOR_SESSION_SECRET?: string;
 }
 
 export const REQUIRED_KEY_SECRETS = ["DATA_ENCRYPTION_KEY", "CREDENTIAL_ENCRYPTION_KEY", "IDENTITY_HMAC_KEY", "CHAT_LINK_SECRET"] as const;
@@ -41,7 +43,7 @@ export function evalApiEnabled(env: Pick<AppEnv, "EVAL_API_ENABLED">): boolean {
   return env.EVAL_API_ENABLED === "true";
 }
 
-function isBase64Key32(v: string | undefined): boolean {
+export function isBase64Key32(v: string | undefined): boolean {
   if (!v) return false;
   try {
     return atob(v).length === 32;
@@ -55,6 +57,8 @@ export function configProblems(env: AppEnv): string[] {
   const problems: string[] = REQUIRED_KEY_SECRETS.filter((k) => !isBase64Key32(env[k]));
   if (env.LLM_PROVIDER === "cloudflare-workers-ai" && !env.AI) problems.push("AI");
   if (env.LLM_PROVIDER !== "mock" && env.LLM_PROVIDER !== "cloudflare-workers-ai") problems.push("LLM_PROVIDER");
+  // Console-only: absent disables the console (503) without taking the evaluator API down.
+  if (env.OPERATOR_SESSION_SECRET && !isBase64Key32(env.OPERATOR_SESSION_SECRET)) problems.push("OPERATOR_SESSION_SECRET");
   // R4: explicit tenant identity; readiness fails rather than defaulting a tenant.
   problems.push(...tenantConfigProblems(env));
   return problems;
